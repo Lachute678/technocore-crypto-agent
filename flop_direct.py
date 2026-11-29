@@ -46,8 +46,11 @@ KEY = "flop_direct"
 # 1014039 và có `session run --max-duration`. v0.1.505 (releases.json lúc đó) chỉ có CLI 0.9.1: không có --max-duration, kênh
 # mặc định 120 block -> settle hỏng (AttestationStale, flop-labs/network#1338) nên bị bỏ qua. Các tham số agent dùng
 # (keys import --secret-env/--out/--password-env/--type, --output agent, session run, channel finalize) vẫn còn.
-DEFAULT_IMAGE = ("ghcr.io/flop-labs/flop-core/cli:v0.1.514"
-                 "@sha256:e14e2208df0754957d6732894bf3e7ed79c24d6729e9723813bb5b60ac397318")
+# v0.1.523 (build 2026-11-27 02:08Z, revision b12ab55a) mang CLI 0.10.3: Flop Labs 28/11 "Use the latest command line
+# tool, older versions get refused by the chain". Job `cli-image` trong CI kéo đúng digest này và in phiên bản CLI.
+# v0.1.538 (build 2026-11-28 12:31Z, revision 172e9430): bản kèm CLI 0.10.4 (npm 12:39Z), sau nâng runtime 1014040.
+DEFAULT_IMAGE = ("ghcr.io/flop-labs/flop-core/cli:v0.1.538"
+                 "@sha256:3d467e50fef154353bb1b56a7100d36473240b9032a4451809e5e6a768b34d5e")
 # ESCROW LÀ CHI PHÍ: SDK (compute-channel/session-estimate) ghi "A cooperative spot settle pays the whole escrow
 # to the miner (D-0403), so the escrow is the cost, not a ceiling". Không đặt FLOP_DIRECT_MAX_FLOP -> escrow =
 # minEscrow của offer miner công bố (mức thấp nhất miner nhận), kẹp dưới FLOP_DIRECT_ESCROW_CAP.
@@ -94,11 +97,20 @@ STALE_PROBE_SEC = 3 * 3600
 # còn PAID trong cửa sổ 3 giờ. Testnet 27/11: 5EyqNiBM trả đều tới 19:09Z rồi chỉ còn timedout/REFUNDED, nhưng luật
 # 3 giờ vẫn coi là "ok" tới 22:09Z. Kênh còn mở (LOCKED) chỉ tính là "không PAID" khi đã quá HEALTH_LOCKED_SEC.
 HEALTH_DEGRADED_N = 3
-# Miner "đang trả" có PAID trong chừng này giây = "tươi": các miner tươi được dùng LẦN LƯỢT (miner lâu chưa dùng nhất
-# trước) thay vì luôn miner có PAID mới nhất — 28/11 cả 18 phiên dồn vào một miner (5FZAzdnV). Chia nhu cầu cho nhiều
-# miner độc lập trông giống nhu cầu thật hơn và một miner hỏng không làm hụt cả ngày.
-HEALTH_FRESH_SEC = 3600
 HEALTH_LOCKED_SEC = 30 * 60
+# Explorer SẬP (FLOPScan hay trả 503 "Era-T reader unavailable", 29/11 có lúc >15 phút): không đọc được kênh của miner
+# thì dùng lại sức khoẻ ĐÃ LƯU của miner đó nếu chưa quá HEALTH_CACHE_SEC, thay vì coi mọi miner là "không rõ" (khi
+# đó vòng xoay có thể rơi vào miner đã chết, mất ~10 phút + phí). Đọc hỏng một miner thì cả lượt coi explorer sập,
+# không gọi tiếp cho các miner còn lại.
+HEALTH_CACHE_SEC = 6 * 3600
+# Không có cả sức khoẻ đã lưu (explorer sập từ lâu): xếp theo LỊCH SỬ PHIÊN CỦA CHÍNH VÍ trong OWN_HISTORY_SEC — miner
+# mà phiên gần nhất của ví với nó xong thì luân phiên trước, miner mà phiên gần nhất lỗi / không rõ kết quả xếp cuối.
+# Testnet 29/11 11:43-12:30Z: explorer sập ~3 giờ, vòng xoay lần lượt rơi vào 5DZg2SeJ, 5EyqNiBM, 5HHGMQ3r (đều vừa
+# lỗi với ví) trong khi 5GYkfhrk/5FZAzdnV vừa trả đều.
+OWN_HISTORY_SEC = 24 * 3600
+# Luân phiên các miner "đang trả" có KẾT CỤC GẦN NHẤT (kênh của bất kỳ agent nào) là PAID và ví mình không đang
+# lỗi liên tiếp với miner đó: miner lâu chưa dùng nhất trước. Trước đây chỉ luân phiên miner có PAID trong 1 giờ ->
+# miner khoẻ nhưng tạm ít khách (28/11: 5EfSPZVx, 5DZg2SeJ) bị loại, mọi phiên lại dồn vào một miner.
 # CLI từ chối RÕ RÀNG vì không tới được RPC chain (vd. "RPC unreachable: connection to wss://... timed out"): lỗi của
 # mạng chung, không phải của miner -> nghỉ CHUNG ngắn rồi thử lại, không chặn miner 1 giờ. Testnet 27/11: RPC quá tải
 # (trả lời 4-10 s, sát ngưỡng 10 s của CLI) khiến cả 2 miner bị chặn 1 giờ mỗi lần chập chờn.
@@ -695,7 +707,8 @@ def pace_limit(cfg: dict, now: int, salt: str = "") -> tuple[float, bool]:
 _DURABLE_TOP = ("day", "unknown_until", "wait_until", "wait_why", "prompt_idx", "miner_idx", "gnpt", "stats",
                 "last_attempt", "orphan_since", "orphan_last", "done", "unknown_escrow", "attempt", "rev")
 _DURABLE_MINER = ("unknown_until", "wait_until", "wait_why", "cap", "sessions", "unknown_nonce", "unknown_since",
-                  "unknown_escrow", "unknown_day", "fail_streak", "probe_at", "last_used")
+                  "unknown_escrow", "unknown_day", "fail_streak", "probe_at", "last_used", "health", "own_ok",
+                  "own_fail")
 _PENDING_CORE = ("channel", "ts", "network", "miner", "error", "alerted", "force", "fin_tries", "fin_at", "fin_tx",
                  "fin_alerted", "max_flop", "rec_at", "rec_tries", "rec_tx", "hold")
 _PENDING_LEARN = ("model", "model_hash", "ptok", "completion_tokens")
@@ -709,7 +722,7 @@ def durable_view(g: dict, level: int = 0) -> dict:
     (kênh lỗi luôn giữ — chúng chặn miner đang có thể khoá FLOP), mỗi mức bỏ thêm 5."""
     g = g if isinstance(g, dict) else {}
     out = {k: g[k] for k in _DURABLE_TOP if k in g and not (level >= 1 and k == "stats")}
-    out["miners"] = {k: {f: v[f] for f in _DURABLE_MINER if f in v}
+    out["miners"] = {k: {f: v[f] for f in _DURABLE_MINER if f in v and not (level >= 1 and f == "health")}
                      for k, v in (g.get("miners") or {}).items() if isinstance(v, dict)}
     out["miners"] = {k: v for k, v in out["miners"].items() if v}
     fields = _PENDING_CORE + (() if level >= 1 else _PENDING_LEARN)
@@ -939,6 +952,58 @@ def miner_health(rows, now: int) -> tuple:
     if len(tail) >= HEALTH_DEGRADED_N and not any(ok for _, ok in tail):
         return "stale", len(recent), last_paid      # đang hỏng: chỉ thăm dò, dùng lại ngay khi PAID cho ai đó
     return ("ok" if recent else "stale"), len(recent), last_paid
+
+
+def cached_health(saved, now: int) -> tuple:
+    """Sức khoẻ đã lưu [nhãn, số PAID, giờ PAID mới nhất, kết cục gần nhất PAID, lúc đọc] -> bộ 4 như lúc đọc explorer,
+    hoặc ("unknown", 0, None, None) khi không có / hỏng / cũ hơn HEALTH_CACHE_SEC. "ok" mà PAID mới nhất đã quá
+    HEALTH_STALE_SEC tính tới `now` thì hạ thành "stale" (miner có thể đã ngừng trả trong lúc explorer sập)."""
+    try:
+        label, n, last_paid, latest_ok, at = saved
+        at, n = int(at), int(n)
+        last_paid = None if last_paid is None else int(last_paid)
+    except (TypeError, ValueError):
+        return "unknown", 0, None, None
+    if label not in ("ok", "stale", "new") or not 0 <= now - at <= HEALTH_CACHE_SEC:
+        return "unknown", 0, None, None
+    if label == "ok" and (last_paid is None or now - last_paid > HEALTH_STALE_SEC):
+        label = "stale"
+    return label, n, last_paid, latest_ok if latest_ok in (True, False) else None
+
+
+def own_history_rank(st: dict, now: int) -> int:
+    """0 = phiên gần nhất của ví với miner này (trong OWN_HISTORY_SEC) xong; 2 = lỗi / không rõ kết quả, hoặc đang có
+    chuỗi lỗi; 1 = không có lịch sử gần đây."""
+    st = st if isinstance(st, dict) else {}
+    ok, bad = int(st.get("own_ok") or 0), int(st.get("own_fail") or 0)
+    ok = ok if now - ok <= OWN_HISTORY_SEC else 0
+    bad = bad if now - bad <= OWN_HISTORY_SEC else 0
+    if int(st.get("fail_streak") or 0) or (bad and bad >= ok):
+        return 2
+    return 0 if ok else 1
+
+
+def latest_outcome_paid(rows, now: int):
+    """Kết cục của kênh GẦN NHẤT đã có kết cục của một miner (mọi agent): True = PAID, False = hoàn tiền hoặc còn khoá
+    quá HEALTH_LOCKED_SEC, None = chưa có kênh nào có kết cục."""
+    best = None
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        try:
+            t = int(r.get("openedAt")) // 1000
+        except (TypeError, ValueError):
+            continue
+        pay = str(r.get("paymentStatus") or "").upper()
+        if pay == "PAID":
+            ok = True
+        elif pay == "REFUNDED" or now - t > HEALTH_LOCKED_SEC:
+            ok = False
+        else:
+            continue
+        if best is None or t > best[0]:
+            best = (t, ok)
+    return None if best is None else best[1]
 
 
 def _health_on() -> bool:
@@ -1520,19 +1585,31 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                                        "— không mở thêm"))
 
     _health = {}
+    _explorer = {"down": False}
 
     def health(m):
         """("ok"|"stale"|"new"|"unknown", số PAID gần đây, giờ PAID mới nhất) — đọc explorer MỘT lần mỗi miner mỗi lượt."""
         k = _mkey(m["miner"])
         if k not in _health:
             if miner_channels_fn is None or not _health_on():
-                _health[k] = ("unknown", 0, None)
+                _health[k] = ("unknown", 0, None, None)
             else:
-                try:
-                    _health[k] = miner_health(miner_channels_fn(m["miner"]), now)
-                except Exception as e:
-                    log(f"[direct] đọc kênh của miner {m['miner'][:8]}… lỗi ({type(e).__name__}) — không chấm sức khoẻ")
-                    _health[k] = ("unknown", 0, None)
+                rows, err = None, ""
+                if not _explorer["down"]:
+                    try:
+                        rows = miner_channels_fn(m["miner"])
+                    except Exception as e:
+                        err = type(e).__name__
+                        _explorer["down"] = True
+                if rows is not None:
+                    _health[k] = miner_health(rows, now) + (latest_outcome_paid(rows, now),)
+                    mstate(m)["health"] = list(_health[k]) + [int(now)]
+                else:
+                    _health[k] = cached_health(mstate(m).get("health"), now)
+                    why = f"lỗi ({err})" if err else "bỏ qua (explorer đang lỗi)"
+                    log(f"[direct] đọc kênh của miner {m['miner'][:8]}… {why} — "
+                        + (f"dùng sức khoẻ đã lưu: {_health[k][0]}" if _health[k][0] != "unknown"
+                           else "không có sức khoẻ đã lưu, không chấm"))
         return _health[k]
 
     def blocked(m):
@@ -1628,8 +1705,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         _rank = {"ok": 0, "unknown": 1, "new": 1, "stale": 2}
         def _order(m):
             h = health(m)
-            if h[0] == "ok" and h[2] and now - h[2] <= HEALTH_FRESH_SEC:
-                return (0, 0, int(mstate(m).get("last_used") or 0), 0)      # tươi: lần lượt, lâu chưa dùng trước
+            st_m = mstate(m)
+            if h[0] == "ok" and h[3] is True and not int(st_m.get("fail_streak") or 0):
+                return (0, 0, int(st_m.get("last_used") or 0), 0)       # khoẻ: lần lượt, lâu chưa dùng trước
+            if h[0] == "unknown":                                       # explorer sập, không có sức khoẻ đã lưu
+                own = own_history_rank(st_m, now)
+                if own == 0:
+                    return (0, 0, int(st_m.get("last_used") or 0), 0)   # vừa xong với ví: luân phiên như miner khoẻ
+                return (own, 1, -int(st_m.get("own_ok") or 0), 0)
             return (_rank.get(h[0], 1), 1, -(h[2] or 0), -h[1])
         rr.sort(key=_order)
     dirty = False                                                     # có kết quả phiên chưa lưu xuống đĩa
@@ -1933,6 +2016,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 out["sessions"].append({"miner": m["miner"], "channel": ch, "escrow": max_flop, "max_tokens": tokens})
                 st["sessions"] = int(st.get("sessions") or 0) + 1
                 st.pop("fail_streak", None)
+                st["own_ok"] = now
                 log(f"[direct] phiên với miner {m['miner'][:8]}… xong, kênh {ch[:12]}… "
                     f"({res.get('completion_tokens') or '?'} token, escrow {max_flop}) — chờ explorer finalized để ghi sổ")
                 last = ("opened", "")
@@ -1968,6 +2052,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 break
             if ambiguous or not (has_ch or refused):
                 st["unknown_until"] = now + UNKNOWN_HOLD_SEC
+                st["own_fail"] = now
                 _note_unknown(st, now, pre_nonce, max_flop, day)
                 if not has_ch:
                     _mark_orphan(g, now, network, max_flop, **orphan_kw)
@@ -1987,6 +2072,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 break                                  # miner kế cũng dùng cùng RPC: thử lại cả lượt sau
             streak = int(st.get("fail_streak") or 0) + 1
             st["fail_streak"] = streak
+            st["own_fail"] = now
             wait = min(ERROR_BACKOFF_MAX_SEC, ERROR_BACKOFF_SEC * 2 ** min(streak - 1, 8))
             st.update(wait_until=now + wait, wait_why=str(err.get("code") or "session failed")[:60])
             if streak > 1:
