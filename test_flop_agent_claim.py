@@ -228,6 +228,20 @@ def test_dust_transfer_after_a_502_is_not_taken_as_the_grant():
     assert out2 != "claimed-onchain" and not rec2.get("last_ok_ts")
 
 
+def test_only_transfers_of_at_least_9_flop_after_a_502_count_as_the_grant():
+    # Fork: MIN_GRANT = 9 -> 8.99 FLOP từ ví lạ không phải faucet; 9 FLOP thì nhận là khoản faucet đã về.
+    def tx(planck, h):
+        return {"hash": h, "method": "transferKeepAlive", "section": "balances", "sender": OTHER,
+                "params": [{"Id": ADDR}, planck], "success": True, "timestamp": str(int((NOW + 60) * 1000))}
+    rec, _, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([_retry502()], []))
+    rec2, out2, _ = fac.run_step(dict(rec), KEY, ADDR, NOW + 1000, _get(), _post([_retry502()], []),
+                                 grants_fn=lambda a: [tx("8,990,000,000,000,000,000", "0xsmall")])
+    assert out2 != "claimed-onchain" and not rec2.get("last_ok_ts")
+    rec3, out3, _ = fac.run_step(dict(rec), KEY, ADDR, NOW + 1000, _get(), _post([], []),
+                                 grants_fn=lambda a: [tx("9,000,000,000,000,000,000", "0xnine")])
+    assert out3 == "claimed-onchain" and rec3["last_ok_ts"] == NOW + 60
+
+
 def test_grant_pending_then_429_on_the_same_nonce_counts_as_claimed():
     sent = []
     rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([(503, {"reason": "grant_pending"}, None)], sent))

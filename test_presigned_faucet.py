@@ -167,6 +167,26 @@ def test_dust_transfer_from_a_stranger_is_not_a_faucet_grant():
     assert out != "already-granted" and not st.get("last_ok_ts")
 
 
+def _incoming(amount_planck: str, tx: str) -> dict:
+    return {"hash": tx, "method": "transferKeepAlive", "section": "balances",
+            "sender": "5DLeyzzMT2jVaN14Vv9xjdeEuTmCFAf9bo72hGh4pL7LHo9h", "success": True,
+            "timestamp": str((DAY0 + 19 * 3600) * 1000), "params": [{"Id": ADDR}, amount_planck]}
+
+
+def test_only_transfers_of_at_least_9_flop_count_as_a_faucet_grant():
+    # Fork: khoản < 9 FLOP (vd. 8.99 hoặc 2.5 từ ví lạ) không phải faucet -> không hoãn lịch xin; 9 và 10 FLOP thì có.
+    for planck in ("8,990,000,000,000,000,000", "2,500,000,000,000,000,000"):
+        st = {}
+        out = sp.run(_doc(), st, DAY0 + 20 * 3600, get=lambda u: (500, None), post=None,
+                     txs_fn=lambda a, p=planck: [_incoming(p, "0xsmall")])
+        assert out != "already-granted" and not st.get("last_ok_ts"), planck
+    for planck in ("9,000,000,000,000,000,000", "10,000,000,000,000,000,000"):
+        st = {}
+        out = sp.run(_doc(), st, DAY0 + 20 * 3600, get=lambda u: (500, None), post=None,
+                     txs_fn=lambda a, p=planck: [_incoming(p, "0xgrant")])
+        assert out == "already-granted" and st["last_ok_ts"] == DAY0 + 19 * 3600, planck
+
+
 def test_grant_pending_then_429_counts_as_granted(monkeypatch):
     # Testnet 30/11 07:04Z: faucet trả grant_pending (đang xếp hàng cấp) rồi 429 -> 10 FLOP về ví 07:05Z. Trước đây lịch
     # coi là bị từ chối và xin lại (bị từ chối) mỗi giờ suốt 24 giờ.
