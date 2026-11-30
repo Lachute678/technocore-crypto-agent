@@ -4839,6 +4839,12 @@ def _attrib_net() -> str:
 # chấm sức khoẻ miner / đọc số dư / đối soát kênh của cả lượt. Thử lại lỗi 5xx và lỗi mạng vài lần, cách nhau ngắn.
 EXPLORER_TRIES = 3
 EXPLORER_RETRY_PAUSE = 1.5
+# Explorer SẬP (testnet 29-30/11: 503 sau ~10 s mỗi lần): mỗi lời gọi hỏng tốn ~35 s (3 lần thử + nghỉ) và một lượt gọi
+# hàng chục lần (từng kênh chờ, giao dịch ví, số dư, offer...) -> lượt 8-11 phút, lượt kế bị huỷ khi xếp hàng, việc lấy
+# lại escrow hết thời gian. Hỏng HẲN một lần (hết lượt thử) thì các lời gọi sau tới cùng host trong EXPLORER_DOWN_SEC
+# trả lỗi NGAY, cùng dạng (Response 503 / ném lỗi mạng). Mỗi lượt là một tiến trình mới: lượt sau thử lại bình thường.
+EXPLORER_DOWN_SEC = 600
+_EXPLORER_DOWN = {}
 
 
 def _explorer_get(url, **kw):
@@ -4846,6 +4852,15 @@ def _explorer_get(url, **kw):
     cuối (caller vẫn tự raise_for_status / xử lý 404); hết lượt mà chỉ có lỗi mạng thì ném lỗi đó."""
     kw.setdefault("headers", {"User-Agent": UA})
     kw.setdefault("timeout", 15)
+    host = str(url).split("/")[2] if str(url).count("/") >= 2 else str(url)
+    down = _EXPLORER_DOWN.get(host)
+    if down and time.time() < down[0]:
+        if down[1] == "exc":
+            raise requests.ConnectionError(f"explorer {host} đang lỗi — bỏ qua trong lượt này")
+        r = requests.Response()
+        r.status_code, r.url, r.reason = 503, url, "Service Unavailable (explorer đang lỗi — bỏ qua trong lượt này)"
+        r._content = b'{"error":"explorer down"}'
+        return r
     last = None
     for i in range(EXPLORER_TRIES):
         try:
@@ -4854,10 +4869,12 @@ def _explorer_get(url, **kw):
             last = e
         else:
             if r.status_code < 500:
+                _EXPLORER_DOWN.pop(host, None)
                 return r
             last = r
         if i < EXPLORER_TRIES - 1 and EXPLORER_RETRY_PAUSE > 0:
             time.sleep(EXPLORER_RETRY_PAUSE * (i + 1))
+    _EXPLORER_DOWN[host] = (time.time() + EXPLORER_DOWN_SEC, "exc" if isinstance(last, Exception) else "5xx")
     if isinstance(last, Exception):
         raise last
     return last
@@ -5970,8 +5987,7 @@ def direct_session_step(state: dict, private_key, now: int) -> str:
                     continue
             return min(caps) if caps else None
 
-        def balance(addr):
-            # Số dư khả dụng của ví trên explorer đúng mạng (FLOP); không đọc được -> None (không thu theo số dư).
+        def balance_explorer(addr):
             r = _explorer_get(f"{explorer}/api/accounts/{addr}", headers={"User-Agent": UA}, timeout=15)
             if r.status_code == 404:
                 return None
@@ -5985,6 +6001,18 @@ def direct_session_step(state: dict, private_key, now: int) -> str:
                 return _D(int(str(raw))) / _D(10) ** 18 if raw is not None else None
             except ValueError:
                 return None
+
+        def balance(addr):
+            # Số dư khả dụng của ví (FLOP): explorer đúng mạng; explorer lỗi/không biết -> đọc THẲNG chain qua RPC
+            # (System.Account: free - frozen). Cả hai không đọc được -> None (không thu theo số dư). Testnet 30/11:
+            # FLOPScan sập cả ngày -> lượt nào cũng "đọc số dư ví lỗi", mất chốt "ví không đủ tiền thì dừng".
+            try:
+                v = balance_explorer(addr)
+            except Exception:
+                v = None
+            if v is None and rpc_url:
+                v = direct_rpc_free_balance(rpc_call, addr)
+            return v
 
         rpc_url = direct_rpc_url(network)
 
@@ -6035,7 +6063,9 @@ def direct_session_step(state: dict, private_key, now: int) -> str:
             deadline=direct_deadline(), alert=_telegram_send, checkpoint=checkpoint,
             spend_room=lambda: combined_spend_room(state, now),
             booked_fn=(lambda cid: _tm.direct_booked(cid)) if testnet else None, nonce_fn=nonce,
-            rpc_ready_fn=rpc_ready if rpc_url else None, own_txs_fn=own_txs, miner_channels_fn=miner_channels)
+            rpc_ready_fn=rpc_ready if rpc_url else None, own_txs_fn=own_txs, miner_channels_fn=miner_channels,
+            # Explorer sập: đọc thẳng chain (image CLI, không seed) để tìm kênh mồ côi và vẫn lấy lại escrow kênh lỗi.
+            chain_channels_fn=lambda a, wins: flop_direct.chain_own_channels(a, wins, network=network))
         direct_kv_persist(state, private_key)
         save_state({flop_direct.KEY: state.get(flop_direct.KEY)})
         global _DIRECT_LAST
@@ -6091,6 +6121,30 @@ _RUN_STARTED = None                  # main() đặt; ngoài main (thư viện/t
 def _mempool_blocked() -> bool:
     import token_manager
     return token_manager.testnet_enabled() and not MEMPOOL_TESTNET_ALLOWED
+
+
+def direct_rpc_free_balance(call, addr):
+    """Số dư KHẢ DỤNG (FLOP, Decimal) của `addr` đọc thẳng chain: state_getStorage System.Account -> AccountData
+    {free, reserved, frozen} (u128 LE sau nonce/consumers/providers/sufficients 4×u32) -> free - frozen. Lỗi/không có
+    tài khoản -> None (khác 0: không biết)."""
+    import hashlib
+    from decimal import Decimal as _D
+
+    import flop_gateway
+    pk = flop_gateway.account_pubkey(addr)
+    if pk is None:
+        return None
+    key = ("0x26aa394eea5630e07c48ae0c9558cef7b99d880ec681799c0cf30e8886371da9"
+           + hashlib.blake2b(pk, digest_size=16).hexdigest() + pk.hex())
+    try:
+        raw = call("state_getStorage", [key])
+        b = bytes.fromhex(str(raw or "")[2:])
+    except Exception:
+        return None
+    if len(b) < 64:
+        return None
+    free, frozen = int.from_bytes(b[16:32], "little"), int.from_bytes(b[48:64], "little")
+    return _D(max(0, free - frozen)) / _D(10) ** 18
 
 
 def direct_rpc_not_ready(call) -> str:

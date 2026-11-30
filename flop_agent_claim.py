@@ -36,6 +36,9 @@ REFUSE_MIN = 6 * 3600              # bị từ chối không kèm giờ chờ ->
 NETWORK_RETRY = 900                # lỗi mạng / 5xx -> 15 phút, GIỮ nonce (gửi lại an toàn)
 CLOSED_RETRY = 1800                # faucet đóng / hết tiền -> 30 phút
 MAX_AMOUNT = 1000.0                # làn agent cấp 10; số lớn hơn mức này là đơn vị sai -> không tin
+# Khoản người khác chuyển vào NHỎ hơn mức này không phải faucet (faucet cấp 10 / 25 FLOP). Testnet 29/11 08:32Z: một ví
+# lạ chuyển 0.001 FLOP vào ví agent -> bị đọc thành "đã nhận faucet", lịch xin tự hoãn 24 giờ dù chưa nhận gì.
+MIN_GRANT = 1.0
 # Nonce chưa có kết quả cuối (5xx/mạng) giữ tối đa chừng này rồi đổi nonce mới. Testnet 26/11: faucet trả 502 cho
 # mọi lần gửi nhưng VẪN chuyển 10 FLOP lúc 19:25Z -> agent giữ nonce cũ mãi, không biết đã nhận. Đổi nonce an toàn:
 # faucet tự giới hạn 10 FLOP / ví / 24 giờ nên không thể trả hai lần.
@@ -186,7 +189,7 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             except Exception:
                 gs = []
             hit = sorted((g for g in gs if g["ts"] >= born - 120 and g["tx"] and g["tx"] not in known
-                          and 0 < g["amount"] <= MAX_AMOUNT), key=lambda g: g["ts"])
+                          and MIN_GRANT <= g["amount"] <= MAX_AMOUNT), key=lambda g: g["ts"])
             if hit:
                 g = hit[0]
                 rec["nonce"] = None
@@ -250,12 +253,23 @@ def run_step(rec, wallet_priv, address: str, now: float, http_get, http_post, gr
             return done("sig-unsupported", retry=SIG_FAIL_PAUSE,
                         alert=("⚠️ Faucet testnet từ chối chữ ký của ví ed25519 (cả bản thô lẫn bản <Bytes>). "
                                "Agent tạm dừng xin 7 ngày; cần FLOP xác nhận faucet có nhận ví ed25519 không."))
-        if st >= 500 or st == 0 or reason in ("indexer_unavailable", "retry_later"):
+        if reason == "grant_pending":
+            rec["queued"] = nonce                                # faucet đã nhận nonce này, đang xếp hàng cấp
+        if st >= 500 or st == 0 or reason in ("indexer_unavailable", "retry_later", "grant_pending", "faucet_busy"):
             # Chưa có kết quả cuối -> GIỮ nonce (faucet hứa gửi lại cùng nonce không trả hai lần).
             return done(f"retry:{st}:{reason}",
                         retry=max(60, wait) if wait is not None else (300 if reason else NETWORK_RETRY))
         # 4xx khác / 429: kết quả cuối -> nonce mới lần sau; chờ đúng giờ faucet hẹn, không có thì ≥ 6 giờ.
         rec["nonce"] = None
+        if st in (409, 429) and rec.get("queued") == nonce:
+            # Faucet đã NHẬN nonce này (grant_pending) rồi chặn gửi lại: coi là ĐÃ NHẬN, xin lại sau 24 giờ. Testnet
+            # 30/11 07:04Z: grant_pending rồi 429 -> 10 FLOP về ví 07:05Z; trước đây coi là bị từ chối, xin lại mỗi giờ.
+            rec.pop("queued", None)
+            rec["last_ok_ts"] = now_i
+            rec.setdefault("claims", []).append({"ts": now_i, "amount": None, "tx": "", "tier": "queued"})
+            return done("claimed-queued", retry=DAY + 120,
+                        alert=f"✅ Faucet testnet: yêu cầu của ví {address[:8]}…{address[-4:]} đã vào hàng cấp "
+                              "(grant_pending) — coi là đã nhận, xin lại sau 24 giờ.")
         first = rec.get("refused_reason") != reason
         rec["refused_reason"] = reason
         msg = str(body.get("error") or "")[:160]

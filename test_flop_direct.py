@@ -817,6 +817,26 @@ def test_unsupported_option_stops_every_miner(monkeypatch, three_miners):
     assert step(st, MultiCLI(), offers_fn=_offers_for(MINER, M2, M3), now=NOW + 300)["outcome"] == "backoff"
 
 
+def test_cli_too_old_for_the_chain_runtime_is_our_fault_not_the_miners(monkeypatch, three_miners):
+    # 30/11 07:17Z: runtime testnet 1014042, SDK trong image v0.1.538 chỉ nhận tới 1014041 -> mọi phiên hỏng và agent
+    # chặn từng miner (lỗi 3 lần liền — nghỉ 4h) dù lỗi nằm ở CLI của mình.
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "3")
+    err = json.dumps({"ok": False, "message": "Unsupported runtime spec version 1014042; qualified spec versions are "
+                                              "1013000, 1014040, 1014041"})
+    cli = MultiCLI(by_miner={MINER: (1, "", err)})
+    st, alerts = {}, []
+    r = step(st, cli, offers_fn=_offers_for(MINER, M2, M3), alerts=alerts)
+    g = st[fd.KEY]
+    assert r["outcome"] == "cli_outdated" and cli.miners() == [MINER]               # dừng ngay, không thử miner khác
+    assert not mst(st).get("fail_streak") and not mst(st).get("wait_until")         # không chặn miner
+    assert g["wait_until"] == NOW + fd.RUNTIME_OLD_BACKOFF_SEC and len(alerts) == 1
+    assert g["day"]["escrow"] == 0                                                   # chưa mở kênh: trả lại trần ngày
+    assert step(st, MultiCLI(), offers_fn=_offers_for(MINER, M2, M3), now=NOW + 300)["outcome"] == "backoff"
+    cli2 = MultiCLI(by_miner={MINER: (1, "", err)})
+    step(st, cli2, offers_fn=_offers_for(MINER, M2, M3), now=NOW + fd.RUNTIME_OLD_BACKOFF_SEC + 60, alerts=alerts)
+    assert len(alerts) == 1                                                          # báo một lần mỗi image
+
+
 def test_own_wallet_and_denied_entries_are_dropped_but_others_used(monkeypatch):
     monkeypatch.delenv("FLOP_DIRECT_MINER")
     monkeypatch.delenv("FLOP_DIRECT_ENDPOINT")
@@ -1399,10 +1419,11 @@ def test_cli_timeout_marks_the_run_for_orphan_discovery_and_finds_the_channel():
                                                                              for a in alerts)
     assert r["outcome"] in ("pending", "hold_unknown")                                 # miner bị chặn tới khi kênh xong
     step(st, CLI(), explorer={CH: paid()}, now=NOW + 600, own_channels_fn=lambda a: rows)
-    assert st[fd.KEY]["pending"] == [] and fd._short(CH) in st[fd.KEY]["done"]
+    # Kênh mồ côi đã xong (gỡ luôn khoản giữ của phiên -> miner mở phiên mới ngay; CLI giả trả lại cùng id CH).
+    assert [p for p in st[fd.KEY]["pending"] if p.get("error")] == [] and fd._short(CH) in st[fd.KEY]["done"]
     assert tm.load_ledger()["session_cumulative"]["FLOP"] == "0.021"                 # kênh mồ côi PAID -> ghi sổ
     step(st, CLI(), explorer={CH: paid()}, now=NOW + 900, own_channels_fn=lambda a: rows)
-    assert st[fd.KEY]["pending"] == []                                                # không thêm lại kênh đã xong
+    assert [p for p in st[fd.KEY]["pending"] if p.get("error")] == []                # không thêm lại kênh đã xong
 
 
 def test_orphan_search_stops_after_its_window():
@@ -3172,3 +3193,178 @@ def test_own_failure_and_unknown_outcome_are_recorded():
     st2 = {}
     step(st2, CLI(session=(137, "", "")))                 # container bị giết, không JSON: không rõ kết quả
     assert mst(st2)["own_fail"] == NOW and mst(st2)["unknown_until"] > NOW
+
+
+# --- explorer sập: đọc thẳng chain (flop_chainscan.mjs) ---------------------------------------------------------
+
+class _ExplorerDown:
+    def get(self, cid):
+        raise RuntimeError("503 Era-T reader unavailable")
+
+
+def _boom(addr):
+    raise RuntimeError("503")
+
+
+def _expired(cid, back=5 * 10 ** 17):
+    return {cid: {"state": "pendingAck", "action": "expire", "ok": True, "tx": "0xe1", "refunded": str(back)}}
+
+
+def test_explorer_down_orphan_is_found_on_chain_then_expired_and_frees_the_daily_cap():
+    st = {}
+    step(st, CLI(session=(None, "", "")))                                      # CLI bị ngắt: không biết id kênh
+    day0 = st[fd.KEY]["day"]["escrow"]
+    seen = []
+    rows = [{"channelId": CH, "agent": ADDR, "miner": MINER, "escrow": str(5 * 10 ** 16), "openedAt": (NOW + 5) * 1000},
+            {"channelId": CH2, "agent": OTHER, "miner": MINER, "escrow": "1", "openedAt": (NOW + 5) * 1000}]
+
+    def chain(addr, wins):
+        seen.append((addr, wins))
+        return rows
+    step(st, RecoverCLI(), explorer=_ExplorerDown(), now=NOW + 300, own_channels_fn=_boom, chain_channels_fn=chain)
+    pend = st[fd.KEY]["pending"]
+    assert seen and seen[0][0] == ADDR and any(a <= NOW + 5 <= b for a, b in seen[0][1])   # khung của phiên bị ngắt
+    assert [p["channel"] for p in pend] == [CH] and "chain" in pend[0]["error"] and pend[0]["max_flop"] == "0.05"
+    t1 = NOW + fd.RECOVER_AFTER_SEC + 60
+    cli = RecoverCLI(recover=_expired(CH, 5 * 10 ** 16))
+    step(st, cli, explorer=_ExplorerDown(), now=t1, own_channels_fn=_boom, chain_channels_fn=chain)
+    reopened = len(cli.sessions())                                            # miner được gỡ giữ -> mở phiên mới ngay
+    assert len(seen) == 1                                                     # đọc chain có nhịp riêng (CHAIN_SCAN_SEC)
+    assert len(cli.recover_calls) == 1 and cli.recover_calls[0]["env"]["FLOP_RECOVER_CHANNELS"] == CH
+    assert [p for p in st[fd.KEY]["pending"] if p.get("error")] == [] and fd._short(CH) in st[fd.KEY]["done"]
+    assert st[fd.KEY]["stats"]["refunded"] == 1
+    assert day0 > 0 and st[fd.KEY]["day"]["escrow"] == pytest.approx(day0 - 0.05 + 0.05 * reopened)  # cọc về -> trả trần
+
+
+def test_explorer_down_known_failed_channel_is_still_recovered_only_with_the_chain_fallback():
+    st = _settle_unknown({})
+    t1 = NOW + fd.RECOVER_AFTER_SEC + 60
+    old = RecoverCLI(recover=_expired(CH2))
+    step(st, old, explorer=_ExplorerDown(), now=t1)
+    assert old.recover_calls == [] and st[fd.KEY]["pending"]                  # không có fallback: như cũ, chờ explorer
+    cli = RecoverCLI(recover=_expired(CH2))
+    step(st, cli, explorer=_ExplorerDown(), now=t1, chain_channels_fn=lambda a, s: [])
+    assert len(cli.recover_calls) == 1 and CH2 not in [p["channel"] for p in st[fd.KEY]["pending"]]
+    assert fd._short(CH2) in st[fd.KEY]["done"] and st[fd.KEY]["stats"]["refunded"] == 1                                     # gỡ khoản giữ 6 giờ của đúng phiên đó
+
+
+def test_explorer_down_closed_on_chain_is_left_to_the_explorer_and_not_reread():
+    st = _settle_unknown({})
+    t1 = NOW + fd.RECOVER_AFTER_SEC + 60
+    cli = RecoverCLI(recover={CH2: {"state": "closed", "action": "closed"}})
+    step(st, cli, explorer=_ExplorerDown(), now=t1, chain_channels_fn=lambda a, s: [])
+    p = st[fd.KEY]["pending"][0]
+    assert len(cli.recover_calls) == 1 and p["chain_final"] == t1 and "refunded" not in (st[fd.KEY].get("stats") or {})
+    again = RecoverCLI(recover={CH2: {"state": "closed", "action": "closed"}})
+    step(st, again, explorer=_ExplorerDown(), now=t1 + fd.RECOVER_RETRY_SEC + 60, chain_channels_fn=lambda a, s: [])
+    assert again.recover_calls == []
+
+
+def test_timeout_refund_still_waits_for_the_explorer():
+    st = _settle_unknown({})
+    cli = RecoverCLI(recover={CH2: {"state": "open", "action": "timeout", "ok": True, "tx": "0xt", "refunded": "7"}})
+    step(st, cli, explorer=_ExplorerDown(), now=NOW + fd.RECOVER_AFTER_SEC + 60, chain_channels_fn=lambda a, s: [])
+    assert st[fd.KEY]["pending"][0]["rec_tx"] == "0xt"                         # kênh Open: miner có thể đã làm một phần
+
+
+def test_chain_own_channels_runs_the_scan_without_a_seed_and_needs_the_done_line(monkeypatch):
+    monkeypatch.delenv("FLOP_DIRECT_CLI", raising=False)
+    seen = {}
+
+    def runner(cmd, env, timeout):
+        seen.update(cmd=cmd, env=env)
+        lines = [{"channelId": CH, "agent": ADDR, "miner": MINER, "escrow": "5", "openedAt": 1000, "block": 9},
+                 {"channelId": CH2, "agent": OTHER, "miner": MINER, "escrow": "5", "openedAt": 1000},
+                 {"channelId": "nope", "agent": ADDR}, {"done": True, "scanned": 3}]
+        return 0, "\n".join(json.dumps(x) for x in lines), ""
+    rows = fd.chain_own_channels(ADDR, [(1_000, 1_900)], network="testnet", runner=runner)
+    assert rows == [{"channelId": CH, "agent": ADDR, "miner": MINER, "escrow": "5", "openedAt": 1000}]
+    assert seen["cmd"][:2] == ["docker", "run"] and fd.DEFAULT_IMAGE in seen["cmd"]
+    assert json.loads(seen["env"]["FLOP_SCAN_WINDOWS"]) == [[1000, 1900]] and seen["env"]["FLOP_SCAN_ADDR"] == ADDR
+    assert fd.chain_own_channels(ADDR, [], network="testnet", runner=runner) == []
+    assert not any(k.startswith("FLOP_RECOVER") for k in seen["env"])         # chỉ đọc: không seed
+    with pytest.raises(RuntimeError):
+        fd.chain_own_channels(ADDR, [(1_000, 1_900)], network="testnet",
+                              runner=lambda c, e, t: (1, json.dumps({"ok": False, "error": "rpc"}), ""))
+
+
+def test_explorer_down_every_own_chain_channel_goes_to_recovery_even_without_a_matching_hold():
+    # Lượt 30/11 06:28Z: chain liệt kê 14 kênh của ví nhưng 7 kênh PendingAck quá hạn không khớp khoản giữ -> không ai
+    # gửi expireForceOpen. Giờ mọi kênh ví chain liệt kê (chưa xong) đều đi lấy lại escrow; script tự kiểm hạn trên chain.
+    st = {}
+    step(st, CLI(session=(None, "", "")))                                      # có khoản giữ -> có quét chain
+    third = "0x" + "ef" * 32
+    rows = [{"channelId": CH2, "agent": ADDR, "miner": OTHER, "escrow": str(5 * 10 ** 16), "openedAt": (NOW - 7200) * 1000},
+            {"channelId": third, "agent": ADDR, "miner": OTHER, "escrow": str(5 * 10 ** 16), "openedAt": (NOW - 7000) * 1000}]
+    cli = RecoverCLI(recover={**_expired(CH2, 5 * 10 ** 16), third: {"state": "closed", "action": "closed"}})
+    step(st, cli, explorer=_ExplorerDown(), now=NOW + 300, own_channels_fn=_boom, chain_channels_fn=lambda a, w: rows)
+    assert set(cli.recover_calls[0]["env"]["FLOP_RECOVER_CHANNELS"].split(",")) == {CH2, third}
+    g = st[fd.KEY]
+    assert fd._short(CH2) in g["done"] and g["stats"]["refunded"] == 1          # đã hoàn: xong
+    assert fd._short(third) in g["chain_closed"] and fd._short(third) not in g["done"]   # đã đóng: để explorer phân xử
+    again = RecoverCLI()
+    step(st, again, explorer=_ExplorerDown(), now=NOW + 300 + fd.CHAIN_SCAN_SEC, own_channels_fn=_boom,
+         chain_channels_fn=lambda a, w: rows)
+    assert again.recover_calls == []                                          # không gửi lại kênh đã xong / đã đóng
+
+
+def test_explorer_down_tracked_channel_out_of_tries_is_retried_when_the_chain_lists_it():
+    st = _settle_unknown({})
+    st[fd.KEY]["pending"][0].update(rec_tries=fd.RECOVER_MAX_TRIES, rec_at=NOW)
+    st[fd.KEY]["orphan_since"] = NOW
+    st[fd.KEY]["unknown_escrow"] = [[NOW, "testnet", "0.05", MINER, NOW, NOW + 900]]
+    rows = [{"channelId": CH2, "agent": ADDR, "miner": MINER, "escrow": str(5 * 10 ** 16), "openedAt": (NOW - 50) * 1000}]
+    cli = RecoverCLI(recover=_expired(CH2, 5 * 10 ** 16))
+    t1 = NOW + fd.RECOVER_RETRY_SEC + 60
+    step(st, cli, explorer=_ExplorerDown(), now=t1, own_channels_fn=_boom, chain_channels_fn=lambda a, w: rows)
+    assert len(cli.recover_calls) == 1 and CH2 not in [p["channel"] for p in st[fd.KEY]["pending"]]
+
+
+def test_recovery_batch_fits_the_time_left_in_the_run_instead_of_all_or_nothing():
+    # 30/11: điều kiện tính cho cả 8 kênh (870 s) khi lượt đã đi ~380/1020 s -> không lấy lại kênh nào, không log.
+    st = {}
+    step(st, CLI(session=(None, "", "")))
+    ids = ["0x" + f"{i:02x}" * 32 for i in range(1, 8)]
+    rows = [{"channelId": c, "agent": ADDR, "miner": OTHER, "escrow": str(5 * 10 ** 16), "openedAt": (NOW - 7200) * 1000}
+            for c in ids]
+    cli = RecoverCLI(recover={c: _expired(c, 5 * 10 ** 16)[c] for c in ids})
+    logs = []
+    t = [0.0]
+    step(st, cli, explorer=_ExplorerDown(), now=NOW + 300, own_channels_fn=_boom, chain_channels_fn=lambda a, w: rows,
+         deadline=150 + 90 * 3 + 30, clock=lambda: t[0], log=logs.append)
+    sent = cli.recover_calls[0]["env"]["FLOP_RECOVER_CHANNELS"].split(",")
+    assert len(sent) == 3 and set(sent) <= set(ids) and any("3/7" in m for m in logs)
+    assert len([c for c in ids if fd._short(c) in st[fd.KEY]["done"]]) == 3
+
+
+def test_miners_benched_for_our_runtime_incompatibility_are_released():
+    st = {fd.KEY: {"miners": {fd._mkey(MINER): {"wait_until": NOW + 4 * 3600, "wait_why": "RUNTIME_INCOMPATIBLE",
+                                                  "fail_streak": 3, "own_fail": NOW - 60}}}}
+    cli = CLI()
+    r = step(st, cli, now=NOW + 60)
+    assert r["outcome"] == "opened" and len(cli.sessions()) == 1 and not mst(st).get("fail_streak")
+
+
+def test_orphan_found_and_refunded_releases_the_miner_hold_of_that_session():
+    st = {}
+    step(st, CLI(session=(None, "", "")))                                      # CLI bị ngắt: giữ miner 6 giờ
+    assert mst(st)["unknown_until"] == NOW + fd.UNKNOWN_HOLD_SEC
+    rows = [{"channelId": CH, "agent": ADDR, "miner": MINER, "escrow": str(5 * 10 ** 16), "openedAt": (NOW + 5) * 1000}]
+    step(st, RecoverCLI(), explorer=_ExplorerDown(), now=NOW + 300, own_channels_fn=_boom, chain_channels_fn=lambda a, w: rows)
+    assert st[fd.KEY]["pending"][0]["hold"] == NOW
+    cli = RecoverCLI(recover=_expired(CH, 5 * 10 ** 16))
+    r = step(st, cli, explorer=_ExplorerDown(), now=NOW + fd.RECOVER_AFTER_SEC + 60, own_channels_fn=_boom,
+             chain_channels_fn=lambda a, w: rows)
+    assert "unknown_until" not in mst(st) and r["outcome"] == "opened"           # miner dùng lại ngay trong lượt đó
+
+
+def test_a_new_cli_image_clears_every_miner_failure_once():
+    # 30/11: 5 miner nghỉ tới 4h vì client cũ ("session failed"), không phải vì miner.
+    st = {fd.KEY: {"image": "ghcr.io/x/cli:old@sha256:" + "0" * 64, "wait_until": NOW + 3000, "wait_why": "CLI too old",
+                   "miners": {fd._mkey(MINER): {"wait_until": NOW + 4 * 3600, "wait_why": "session failed",
+                                                "fail_streak": 3, "own_fail": NOW - 60, "unknown_until": 0}}}}
+    logs, cli = [], CLI()
+    r = step(st, cli, now=NOW + 60, log=logs.append)
+    assert r["outcome"] == "opened" and st[fd.KEY]["image"] == fd.DEFAULT_IMAGE and any("image CLI mới" in m for m in logs)
+    st[fd.KEY]["miners"][fd._mkey(MINER)].update(wait_until=NOW + 9999, fail_streak=2)
+    assert step(st, CLI(), now=NOW + 120)["outcome"] == "backoff"                    # cùng image: không xoá nữa
