@@ -3100,6 +3100,75 @@ def test_own_failure_streak_takes_a_miner_out_of_the_rotation(monkeypatch, three
     assert cli.miners() and cli.miners()[0] != M2
 
 
+def _hce(ago, status="PAID", escrow=2.0):
+    return dict(_hch(ago, status), escrow=str(int(escrow * 10 ** 18)))
+
+
+def test_miner_paid_rate_counts_outcomes_in_window_and_escrow_band():
+    rows = [_hce(600), _hce(900), _hce(1200, "REFUNDED"), _hce(fd.HEALTH_LOCKED_SEC + 60, "LOCKED"),
+            _hce(300, "LOCKED"),                                   # còn mới: chưa có kết cục
+            _hce(fd.HEALTH_RATE_SEC + 60)]                         # ngoài cửa sổ
+    assert fd.miner_paid_rate(rows, NOW) == (2, 4)
+    assert fd.miner_paid_rate(rows, NOW, 2.0) == (2, 4)
+    # Miner đặt escrow tối thiểu: trả đều kênh 3.5 nhưng hỏng mọi kênh <= 2.0 của ví.
+    big = [_hce(600 + 60 * i, escrow=3.5) for i in range(10)]
+    small = [_hce(4000 + 60 * i, "REFUNDED", escrow=2.0) for i in range(4)]
+    assert fd.miner_paid_rate(big + small, NOW) == (10, 14)
+    assert fd.miner_paid_rate(big + small, NOW, 2.0) == (0, 4)
+    # Quá ít kết cục cỡ của ví -> đếm mọi kênh.
+    assert fd.miner_paid_rate(big + small[:2], NOW, 2.0) == (10, 12)
+    assert fd.miner_paid_rate([], NOW, 2.0) == (0, 0)
+    # Kênh "bụi" (< 0.25 x trần) không tính vào tỉ lệ cỡ của ví.
+    dust = [_hce(700 + 60 * i, "REFUNDED", escrow=0.02) for i in range(8)]
+    ok4 = [_hce(5000 + 60 * i, escrow=1.0) for i in range(4)]
+    assert fd.miner_paid_rate(dust + ok4, NOW, 2.0) == (4, 4)
+
+
+def test_rate_tier():
+    assert fd.rate_tier((0, 0)) == 5 and fd.rate_tier(None) == 5 and fd.rate_tier((5, 3)) == 5
+    assert fd.rate_tier((1, 1)) == 6                                # 1/1 không nhảy lên đầu
+    assert fd.rate_tier((20, 20)) == 9 and fd.rate_tier((9, 20)) == 4 and fd.rate_tier((0, 10)) == 0
+
+
+def test_healthy_miner_with_higher_paid_rate_goes_first(monkeypatch, three_miners):
+    # Cả ba "ok", kết cục gần nhất PAID; M3 trả 9/10, M2 4/10, MINER 5/10 -> M3 trước dù xoay vòng bắt đầu từ MINER.
+    def mk(paid, fail):
+        return [_hce(100 + 60 * i) for i in range(paid)] + [_hce(2000 + 60 * i, "REFUNDED") for i in range(fail)]
+    table = {MINER: mk(5, 5), M2: mk(4, 6), M3: mk(9, 1)}
+    st, used = {}, []
+    for k in range(3):
+        cli = MultiCLI()
+        step(st, cli, offers_fn=_offers_for(MINER, M2, M3), miner_channels_fn=_health_fn(table), now=NOW + 600 * k)
+        used += cli.miners()
+    assert used[0] == M3 and used.count(M3) == 3                     # bậc cao nhất luôn được chọn
+    assert mst(st, M3)["rate"][:2] == [9, 10]
+    # Miner tốt nhất lỗi với ví -> rời nhóm khoẻ, miner kế tiếp theo tỉ lệ được dùng.
+    st[fd.KEY]["miners"][fd._mkey(M3)]["fail_streak"] = 1
+    cli = MultiCLI()
+    step(st, cli, offers_fn=_offers_for(MINER, M2, M3), miner_channels_fn=_health_fn(table), now=NOW + 3000)
+    assert cli.miners()[0] == MINER
+
+
+def test_saved_paid_rate_orders_miners_while_explorer_is_down(monkeypatch, three_miners):
+    # Explorer sập, không có sức khoẻ đã lưu, cả ba vừa xong với ví -> tỉ lệ PAID đã lưu (còn hạn) quyết định thứ tự.
+    ok_t = NOW - 600
+    st = {fd.KEY: {"miners": {fd._mkey(MINER): {"own_ok": ok_t, "rate": [2, 10, NOW - 600]},
+                              fd._mkey(M2): {"own_ok": ok_t, "rate": [9, 10, NOW - 600]},
+                              fd._mkey(M3): {"own_ok": ok_t, "rate": [9, 10, NOW - fd.HEALTH_CACHE_SEC - 60]}}}}
+
+    def boom(m):
+        raise RuntimeError("Era-T reader unavailable")
+    cli = MultiCLI()
+    step(st, cli, offers_fn=_offers_for(MINER, M2, M3), miner_channels_fn=boom)
+    assert cli.miners()[0] == M2                                     # M3: tỉ lệ đã hết hạn -> trung tính
+
+
+def test_durable_view_keeps_rate_only_at_level_zero():
+    g = {"miners": {"k": {"rate": [1, 2, NOW], "health": ["ok", 1, NOW, True, NOW], "cap": 1}}}
+    assert fd.durable_view(g)["miners"]["k"]["rate"] == [1, 2, NOW]
+    assert "rate" not in fd.durable_view(g, 1)["miners"]["k"]
+
+
 def test_latest_outcome_paid():
     assert fd.latest_outcome_paid([], NOW) is None
     assert fd.latest_outcome_paid([_hch(300, "LOCKED")], NOW) is None                 # còn mới, chưa có kết cục
@@ -3368,3 +3437,74 @@ def test_a_new_cli_image_clears_every_miner_failure_once():
     assert r["outcome"] == "opened" and st[fd.KEY]["image"] == fd.DEFAULT_IMAGE and any("image CLI mới" in m for m in logs)
     st[fd.KEY]["miners"][fd._mkey(MINER)].update(wait_until=NOW + 9999, fail_streak=2)
     assert step(st, CLI(), now=NOW + 120)["outcome"] == "backoff"                    # cùng image: không xoá nữa
+
+
+def test_channel_absent_on_chain_after_the_grace_is_dropped_and_frees_the_miner():
+    # 30/11 09:07Z: "open submission outcome unknown" (kênh 0x940f…) — chain không có kênh -> trước đây chặn miner 48 giờ.
+    st = _settle_unknown({})
+    t1 = NOW + fd.RECOVER_AFTER_SEC + 60
+    cli = RecoverCLI(recover={CH2: {"state": "none", "action": "none"}})
+    r = step(st, cli, explorer={}, now=t1)
+    g = st[fd.KEY]
+    assert len(cli.recover_calls) == 1 and fd._short(CH2) in g["done"] and g["stats"]["never_opened"] == 1
+    assert CH2 not in [p["channel"] for p in g["pending"]] and "unknown_until" not in mst(st)
+    assert r["outcome"] == "opened"                                            # miner dùng lại ngay
+
+
+def test_cli_timeout_keeps_and_logs_what_the_cli_printed(monkeypatch):
+    # 30/11: mọi phiên "quá 780s" mà agent vứt hết đầu ra CLI -> không chẩn đoán được.
+    import subprocess
+
+    def boom(*a, **kw):
+        raise subprocess.TimeoutExpired(cmd="flop", timeout=1, output=b"", stderr=b"opening channel\nturn 0 timed out after 60002ms\n")
+    monkeypatch.setattr(fd.subprocess, "run", boom)
+    rc, so, se = fd._run(["flop", "session", "run"], {}, 1)
+    assert rc is None and "turn 0 timed out" in se
+    logs = []
+    step({}, CLI(session=(None, "", "waiting for miner ack\nturn 0 timed out after 60002ms")), log=logs.append)
+    assert any("quá" in m and "turn 0 timed out" in m for m in logs)
+
+
+# --- kiểm miner sẵn sàng trước phiên (miner_ready) -------------------------------------------------------------
+
+GEN = "0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800"
+
+
+def _proof(miner=MINER, ready=True, gen=GEN, model="Qwen/Qwen3-8B"):
+    return {"ready": ready, "account_id": "0x" + fg.account_pubkey(miner).hex(), "genesis_hash": gen,
+            "model_identity": {"registry_model": model}}
+
+
+def test_miner_ready_checks_ready_account_network_and_model():
+    seen = []
+
+    def post(url, body, timeout):
+        seen.append((url, json.loads(body)))
+        return 200, _proof()
+    assert fd.miner_ready("https://m.example", MINER, model="qwen/qwen3-8b", genesis=GEN, post=post) == ""
+    assert seen[0][0] == "https://m.example/session/info-proof" and len(seen[0][1]["challenge"]) == 64
+    cases = [((200, _proof(ready=False)), "ready"), ((200, _proof(miner=OTHER)), "tài khoản"),
+             ((200, _proof(gen="0x" + "11" * 32)), "genesis"), ((200, _proof(model="Qwen/Qwen3-4B")), "Qwen3-4B"),
+             ((502, None), "HTTP 502")]
+    for ans, why in cases:
+        assert why in fd.miner_ready("https://m.example", MINER, model="qwen/qwen3-8b", genesis=GEN,
+                                     post=lambda u, b, t, a=ans: a)
+
+    def boom(url, body, timeout):
+        raise TimeoutError("slow")
+    assert "không trả lời" in fd.miner_ready("https://m.example", MINER, post=boom)
+
+
+def test_a_miner_that_is_not_ready_is_skipped_without_a_session_or_a_fail_streak(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "1")
+    cli, logs = MultiCLI(), []
+    asked = []
+
+    def ready(m):
+        asked.append(m["miner"])
+        return "miner báo chưa ready" if m["miner"] == MINER else ""
+    st = {}
+    r = step(st, cli, offers_fn=_offers_for(MINER, M2, M3), ready_fn=ready, log=logs.append)
+    assert r["outcome"] == "opened" and MINER not in cli.miners() and len(cli.sessions()) == 1
+    assert asked[0] == MINER and any("bỏ qua miner" in m for m in logs)
+    assert mst(st)["wait_why"] == "not ready" and not mst(st).get("fail_streak")
