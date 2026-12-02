@@ -1,12 +1,12 @@
 """Gửi MỘT yêu cầu xin faucet testnet đã ký sẵn (tools/presign_faucet.py) khi tới giờ — chạy theo lịch trên máy nhà.
 
-Không cần seed. Mỗi lần chạy (Task Scheduler mỗi 30 phút):
+Không cần seed. Mỗi lần chạy (Task Scheduler mỗi 5 phút):
 1. Chưa tới `next_ts` (24 giờ sau lần nhận gần nhất, hoặc giờ faucet hẹn) -> thoát ngay, KHÔNG gọi faucet.
 2. Ví đã nhận faucet trong 24 giờ qua (xem giao dịch ví trên explorer, kể cả nhận thủ công / agent nhận) -> hẹn
    24 giờ sau khoản đó, thoát.
 3. Faucet phải báo đúng testnet + genesis và đang mở (/chain, /limits); không thì hẹn 30 phút.
 4. Gửi chữ ký: nonce đang dở (lần trước lỗi tạm thời) dùng LẠI — faucet hứa cùng nonce không trả hai lần; không có thì
-   lấy khung đã tới giờ gần nhất chưa dùng. Faucet bận / 5xx -> thử lại mỗi 20 giây, tối đa 15 lần (~5 phút), giữ
+   lấy khung đã tới giờ gần nhất chưa dùng. Faucet bận / 5xx -> thử lại mỗi 20 giây, tối đa 6 lần (~2 phút), giữ
    nonce. Kết quả cuối: cấp -> hẹn 24 giờ; từ chối -> bỏ nonce đó, hẹn đúng giờ faucet báo (không báo: 1-6 giờ).
    Không bao giờ gõ lặp khi bị từ chối (hướng dẫn chính thức: "Never retry a refusal in a loop").
 
@@ -34,10 +34,10 @@ from claim_faucet import UA, http_get, http_post  # noqa: E402
 
 DEFAULT_FILE = Path(os.environ.get("USERPROFILE") or Path.home()) / ".flop-faucet" / "faucet_presigned.json"
 EXPLORER = "https://testnet.flopscan.io"
-TRIES = 15
+TRIES = 6                          # ~2 phút mỗi lượt: lịch 5 phút chạy lượt kế — gửi không dày hơn lượt 30 phút cũ
 PAUSE_SEC = 20
 CLOSED_WAIT = 1800
-TRANSIENT_WAIT = 900
+TRANSIENT_WAIT = 240                # bận: lượt lịch 5 phút kế tiếp thử lại CÙNG nonce
 STALE_SLOT_SEC = 6 * 3600          # khung đã quá giờ lâu hơn chừng này thì bỏ qua (dùng khung mới hơn)
 
 
@@ -158,7 +158,7 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
         state["next_ts"] = now + (max(60, wait) if wait is not None else (3600 if st == 429 else fac.REFUSE_MIN))
         state["last_refusal"] = f"{st}:{reason}"
         return f"refused:{st}:{reason}"
-    state["next_ts"] = now + TRANSIENT_WAIT           # vẫn bận sau ~5 phút: lượt lịch sau thử lại CÙNG nonce
+    state["next_ts"] = now + TRANSIENT_WAIT           # vẫn bận sau ~2 phút: lượt lịch sau thử lại CÙNG nonce
     return "busy-retry-later"
 
 
