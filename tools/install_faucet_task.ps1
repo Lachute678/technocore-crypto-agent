@@ -29,7 +29,8 @@ if (-not (Test-Path (Join-Path $env:USERPROFILE ".flop-faucet\faucet_presigned.j
 # cmd /c để ghi nhật ký (stdout + stderr) nối vào claim.log; PYTHONIOENCODING để tiếng Việt không vỡ.
 # -u: ghi nhật ký ngay từng dòng — không có nó, lượt bị ngắt giữa chừng (0xC000013A) mất sạch nhật ký đang đệm.
 $Arg = "/c set PYTHONIOENCODING=utf-8 && `"$Python`" -u `"$Script`" >> `"$Log`" 2>&1"
-$Action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument $Arg -WorkingDirectory $Repo
+# conhost --headless: chạy cmd KHÔNG mở cửa sổ (không thì lịch 5 phút bật cửa sổ cmd đen lên màn hình mỗi lượt).
+$Action = New-ScheduledTaskAction -Execute "conhost.exe" -Argument "--headless cmd.exe $Arg" -WorkingDirectory $Repo
 $Trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
 $Settings = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 25) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
