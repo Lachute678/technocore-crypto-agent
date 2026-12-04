@@ -5946,6 +5946,14 @@ def direct_session_step(state: dict, private_key, now: int) -> str:
             d = r.json()
             return d.get("data") if isinstance(d, dict) and isinstance(d.get("data"), list) else []
 
+        def miner_info(miner):
+            # Trạng thái miner trên explorer (availability / isActive / blacklisted) — chỉ để xếp miner hỏng rõ ràng xuống cuối.
+            r = _explorer_get(f"{explorer}/api/miners/{miner}", headers={"User-Agent": UA}, timeout=15)
+            if r.status_code != 200:
+                return None
+            d = r.json()
+            return d if isinstance(d, dict) else None
+
         def own_txs(addr):
             # Giao dịch gần đây của ví (explorer): tìm expireForceOpen/timeout đã hoàn kênh lỗi mà explorer xoá (404).
             r = _explorer_get(f"{explorer}/api/accounts/{addr}/transactions", params={"limit": "50"},
@@ -6065,10 +6073,13 @@ def direct_session_step(state: dict, private_key, now: int) -> str:
             spend_room=lambda: combined_spend_room(state, now),
             booked_fn=(lambda cid: _tm.direct_booked(cid)) if testnet else None, nonce_fn=nonce,
             rpc_ready_fn=rpc_ready if rpc_url else None, own_txs_fn=own_txs, miner_channels_fn=miner_channels,
+            miner_info_fn=miner_info,
             # Explorer sập: đọc thẳng chain (image CLI, không seed) để tìm kênh mồ côi và vẫn lấy lại escrow kênh lỗi.
             chain_channels_fn=lambda a, wins: flop_direct.chain_own_channels(a, wins, network=network),
             # Trước mỗi phiên: endpoint miner còn trả lời info-proof (ready, đúng tài khoản/mạng/model) — không tốn FLOP.
-            ready_fn=lambda m: direct_miner_ready(m, testnet))
+            ready_fn=lambda m: direct_miner_ready(m, testnet),
+            # Phí mạng theo độ tắc (hệ số phí trên chain): mở kênh lúc phí thấp, escrow chừa đủ phí.
+            fee_fn=(lambda: flop_direct.chain_open_fee(rpc_call)) if rpc_url else None)
         direct_kv_persist(state, private_key)
         save_state({flop_direct.KEY: state.get(flop_direct.KEY)})
         global _DIRECT_LAST

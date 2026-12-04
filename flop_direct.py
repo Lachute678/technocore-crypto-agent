@@ -34,7 +34,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_DOWN, Decimal, InvalidOperation
 
 import flop_gateway as fg
 
@@ -52,8 +52,15 @@ KEY = "flop_direct"
 # v0.1.544 (build 2026-11-30 02:27Z, revision e574b0f6; CLI 0.10.4, SDK 0.13.1 với runtime-compatibility tới 1014042):
 # testnet nâng runtime lên 1014042 -> v0.1.538 bị SDK từ chối trước khi mở kênh ("Unsupported runtime spec version
 # 1014042; qualified spec versions are ... 1014041"), lượt 30/11 07:17Z mọi phiên đều hỏng.
-DEFAULT_IMAGE = ("ghcr.io/flop-labs/flop-core/cli:v0.1.544"
-                 "@sha256:7a805c151317602977852eab4b602d993dfceeadb88dd2aac5c9376b704476d0")
+# v0.1.567 (= tag `stable` 01/12; CLI 0.10.5, SDK 0.14.0, runtime-compatibility tới 1014042): CLI 0.1.544 tự báo "CLI
+# 0.1.567 is available". Đã đối chiếu layer app: mọi tham số agent dùng còn nguyên; computeChannel / connectFlopApi /
+# miner-admission (fetch/verifySessionInfoProof, modelIdentityHash) / expireForceOpen vẫn có. Mặc định thời hạn kênh mới
+# của CLI (3600 block) không ảnh hưởng: đường force luôn truyền --max-duration.
+# v0.1.603 (= releases.json cli.latest 04/12; CLI 0.11.0, SDK 0.15.0, runtime-compatibility tới 1014047): testnet nâng
+# runtime lên 1014047 ngày 04/12 -> v0.1.567 bị SDK từ chối trước khi mở kênh ("Unsupported runtime spec version
+# 1014047"), không mất phí nhưng không chi được. Đã đối chiếu layer app: mọi cờ CLI agent dùng còn nguyên.
+DEFAULT_IMAGE = ("ghcr.io/flop-labs/flop-core/cli:v0.1.603"
+                 "@sha256:0fc95ddf448743c3c83230b80ecc1fc110984e1d32e3f57ed73a17d6e2bdc8e5")
 # ESCROW LÀ CHI PHÍ: SDK (compute-channel/session-estimate) ghi "A cooperative spot settle pays the whole escrow
 # to the miner (D-0403), so the escrow is the cost, not a ceiling". Không đặt FLOP_DIRECT_MAX_FLOP -> escrow =
 # minEscrow của offer miner công bố (mức thấp nhất miner nhận), kẹp dưới FLOP_DIRECT_ESCROW_CAP.
@@ -120,6 +127,15 @@ OWN_HISTORY_SEC = 24 * 3600
 # Bậc = floor(10 x (PAID+1)/(kết cục+2)) — làm trơn để miner ít mẫu không nhảy lên đầu chỉ nhờ 1/1.
 HEALTH_RATE_SEC = 6 * 3600
 HEALTH_RATE_MIN = 4
+# Trộn thêm KẾT CỤC CỦA CHÍNH VÍ với từng miner (PAID / hoàn tiền, OWN_HISTORY_SEC gần nhất): 01/12 edge-35 đạt 65%
+# trên toàn mạng nhưng hỏng 0/2 với ví. Bậc cuối = (1-OWN_WEIGHT) x bậc toàn mạng + OWN_WEIGHT x bậc của ví (không có
+# lịch sử -> trung tính 5). Giữ tối đa OWN_HIST_KEEP kết cục mỗi miner.
+OWN_WEIGHT = 0.3
+OWN_HIST_KEEP = 20
+# Trạng thái miner trên explorer (/api/miners/<địa chỉ>): chỉ phạt các trạng thái HỎNG RÕ RÀNG (blacklisted, không
+# active, không còn online). KHÔNG phạt theo phiên bản worker hay "available": 01/12 miner08/miner02 (0-1% PAID) vẫn
+# báo available + 0.1.544, còn edge-12 (77%, tốt nhất) chạy 0.1.537.
+_MINER_OK_AVAIL = ("available", "online")
 # Luân phiên các miner "đang trả" có KẾT CỤC GẦN NHẤT (kênh của bất kỳ agent nào) là PAID và ví mình không đang
 # lỗi liên tiếp với miner đó: miner lâu chưa dùng nhất trước. Trước đây chỉ luân phiên miner có PAID trong 1 giờ ->
 # miner khoẻ nhưng tạm ít khách (28/11: 5EfSPZVx, 5DZg2SeJ) bị loại, mọi phiên lại dồn vào một miner.
@@ -127,6 +143,10 @@ HEALTH_RATE_MIN = 4
 # mạng chung, không phải của miner -> nghỉ CHUNG ngắn rồi thử lại, không chặn miner 1 giờ. Testnet 27/11: RPC quá tải
 # (trả lời 4-10 s, sát ngưỡng 10 s của CLI) khiến cả 2 miner bị chặn 1 giờ mỗi lần chập chờn.
 RPC_BACKOFF_SEC = 600
+# RPC TỚI ĐƯỢC nhưng block finalized lệch quá SPEND_FRESH_LIMIT_MS (SDK không ký): độ lệch dao động nhanh (01/12: 21 s
+# lúc 09:47Z, ổn lại sau vài phút) và lần kiểm không gửi giao dịch nào -> chỉ bỏ MỘT lượt (lượt 5 phút kế tiếp thử
+# lại), thay vì RPC_BACKOFF_SEC (mất 2 lượt ngay sau khi faucet về).
+RPC_LAG_BACKOFF_SEC = 240
 # Giới hạn KẾT NỐI RPC của CLI (`--rpc-timeout`, mặc định của CLI 10 s): gồm mở wss + tải metadata (~1 MB) + phiên bản
 # runtime + genesis. Testnet 27/11 quá tải: mỗi lệnh đọc state ~3 s (từ VN) tới 5-10 s (runner Mỹ) -> 10 s không đủ
 # dù đường mạng thông (rpc-probe: wss 5/5 OK). Chỉ là thời gian CHỜ kết nối, không đổi gì on-chain.
@@ -153,6 +173,91 @@ READY_TIMEOUT_SEC = 20
 # CLI/SDK cũ hơn runtime chain ("Unsupported runtime spec version"): lỗi PHÍA MÌNH, không phải miner -> nghỉ chung (không
 # chặn từng miner), báo một lần mỗi image. Ngắn hơn UNSUPPORTED_BACKOFF_SEC: thường chỉ cần đổi image là chạy lại.
 RUNTIME_OLD_BACKOFF_SEC = 3600
+# Chain đặt ESCROW TỐI THIỂU cho mỗi phiên cao hơn FLOP_DIRECT_MAX_FLOP (Flop Labs 01/12: sắp có "a higher minimum
+# session size"): mọi phiên bị từ chối trước khi mở kênh — không mất FLOP nhưng mất trọn ngày chi nếu không ai để ý.
+# Tên lỗi runtime chưa công bố -> nhận theo nội dung; KHÔNG khớp OfferEscrowBelowMinimum (mức tối thiểu trong offer
+# của MỘT miner — lỗi của miner đó, không phải của cả mạng). Nghỉ chung, không chặn miner, báo một lần mỗi mức escrow;
+# KHÔNG tự nâng escrow (cần người duyệt FLOP_DIRECT_MAX_FLOP).
+MIN_ESCROW_BACKOFF_SEC = 3600
+_MIN_ESCROW_RE = re.compile(
+    r"(?<!offer)(escrow|session)[ _]?(is )?(below|under|less than|too (small|low))[ _]?(the )?(network |protocol |session )?"
+    r"min(imum)?|(?<!offer)escrowbelowminimum|sessionbelowminimum|belowminimumsession|minimum (session|escrow)"
+    r"( size)? (is|of|=)|min_?session_?escrow")
+_MIN_VALUE_RE = re.compile(r"min(?:imum)?[^0-9]{0,40}?([0-9][0-9_,]*(?:\.[0-9]+)?)")
+
+
+def min_escrow_hint(msg: str):
+    """Lỗi CLI có phải "escrow dưới mức tối thiểu của MẠNG" không -> (True, mức tối thiểu FLOP | None); không -> (False, None).
+    Số trong lỗi có thể là planck (>= 1e12) -> đổi ra FLOP."""
+    low = str(msg or "").lower()
+    if "offerescrowbelowminimum" in low.replace(" ", "") or not _MIN_ESCROW_RE.search(low):
+        return False, None
+    m = _MIN_VALUE_RE.search(low)
+    if not m:
+        return True, None
+    try:
+        v = Decimal(m.group(1).replace("_", "").replace(",", ""))
+    except InvalidOperation:
+        return True, None
+    if v >= 10 ** 12:
+        v = v / Decimal(10) ** 18
+    return True, (v if v > 0 else None)
+
+
+# CẦU DAO TOÀN VÍ: N phiên LIỀN thất bại (lỗi / không rõ kết quả / kênh bị hoàn) trên >= 2 miner KHÁC NHAU = lỗi chung
+# của mạng chứ không phải một miner (Flop Labs 02/12: sắp CẤM agent tự chọn miner trên testnet — mọi phiên --miner sẽ bị
+# từ chối, mỗi lần mất ~0.01-0.03 FLOP phí, nghỉ theo từng miner vẫn cho 6 miner thử luân phiên cả ngày). Ngừng MỞ KÊNH
+# chung, báo Telegram; đối soát / lấy lại escrow vẫn chạy. Hết giờ nghỉ thử MỘT phiên: lại lỗi thì nghỉ gấp đôi (trần
+# 24h), thành công / PAID thì gỡ hẳn. Không đếm: miner chưa sẵn sàng, RPC, escrow tối thiểu, CLI cũ (đã có nghỉ chung riêng).
+FAIL_BREAKER_DEFAULT = 4                 # FLOP_DIRECT_FAIL_BREAKER (0 = tắt)
+FAIL_BREAKER_MIN_MINERS = 2
+FAIL_BREAKER_HOLD_SEC = 6 * 3600
+FAIL_BREAKER_HOLD_MAX_SEC = 24 * 3600
+
+
+def fail_breaker_n() -> int:
+    try:
+        return max(0, int(_env("FLOP_DIRECT_FAIL_BREAKER") or FAIL_BREAKER_DEFAULT))
+    except ValueError:
+        return FAIL_BREAKER_DEFAULT
+
+
+def breaker_fail(g: dict, miner, msg, now: int) -> None:
+    """Đếm một phiên thất bại của ví (mọi miner) vào chuỗi lỗi liền."""
+    fr = dict(g.get("fail_run") or {})
+    fr["n"] = int(fr.get("n") or 0) + 1
+    if miner:
+        fr["miners"] = ([x for x in (fr.get("miners") or []) if x != _mkey(miner)] + [_mkey(miner)])[-8:]
+    fr["last"] = str(msg or "")[:140]
+    fr.setdefault("since", now)
+    g["fail_run"] = fr
+
+
+def breaker_ok(g: dict) -> None:
+    """Phiên thành công / kênh PAID: gỡ chuỗi lỗi và cầu dao."""
+    g.pop("fail_run", None)
+
+
+def breaker_check(g: dict, now: int, alert=None, log=print) -> bool:
+    """Chuỗi lỗi đủ dài trên đủ miner và CHƯA ngắt ở mức này -> ngắt: nghỉ chung, báo một lần. True = vừa ngắt."""
+    n_max = fail_breaker_n()
+    fr = g.get("fail_run") if isinstance(g.get("fail_run"), dict) else {}
+    n = int(fr.get("n") or 0)
+    if not n_max or n < n_max or len(set(fr.get("miners") or [])) < FAIL_BREAKER_MIN_MINERS \
+            or n <= int(fr.get("tripped_n") or 0):
+        return False
+    trips = int(fr.get("trips") or 0)
+    hold = min(FAIL_BREAKER_HOLD_MAX_SEC, FAIL_BREAKER_HOLD_SEC * 2 ** min(trips, 4))
+    fr.update(tripped_n=n, trips=trips + 1)
+    g["fail_run"] = fr
+    g.update(wait_until=now + hold, wait_why="fail breaker")
+    k = len(set(fr.get("miners") or []))
+    log(f"[direct] ⛔ cầu dao: {n} phiên liền thất bại trên {k} miner — ngừng mở kênh {hold // 3600}h")
+    if alert:
+        alert(f"⛔ FLOP direct: {n} phiên LIỀN thất bại trên {k} miner khác nhau — có thể mạng đã đổi luật (vd. cấm tự chọn "
+              f"miner) hoặc lỗi chung. Ngừng mở kênh {hold // 3600}h để khỏi mất phí; đối soát / lấy lại escrow vẫn chạy, "
+              f"hết giờ thử lại 1 phiên. Lỗi cuối: {str(fr.get('last') or '')[:120]}")
+    return True
 PENDING_ALERT_SEC = 6 * 3600       # kênh chưa xong quá chừng này -> báo (có thể đang bị khoá)
 PENDING_KEEP = 50
 EMPTY_STREAK_MAX = 3               # phiên LIỀN trả escrow mà không có câu trả lời -> ngừng miner đó
@@ -176,9 +281,14 @@ FINALIZE_AFTER_SEC = 7 * 86400 + 3600
 # LẤY LẠI ESCROW khi CLI không tự khôi phục được (testnet 27/11: "cooperative settlement outcome unknown" và "on-chain
 # recovery failed" -> 2 kênh 0.5 FLOP nằm khoá, chặn cả miner tốt nhất). flop_recover.mjs chạy trong image CLI, đọc kênh ở
 # block ĐÃ CHỐT và chỉ gọi lệnh hoàn tiền của pallet: expireForceOpen (PendingAck quá ackDeadline = 600 block) hoặc
-# timeout (Open quá openedAt + maxDuration = 600 block). Thử sau RECOVER_AFTER_SEC, cách nhau RECOVER_RETRY_SEC.
+# timeout (Open quá openedAt + maxDuration = 600 block). Thử từ RECOVER_FIRST_SEC (hạn chót 600 block ~10 phút + biên
+# block chốt), cách nhau RECOVER_RETRY_SEC: script chỉ gửi giao dịch khi chain cho phép ("wait" không tốn lượt thử),
+# nên thử sớm không tốn phí. 01/12: trước đây thử từ phút 20 và cách 30 phút -> phiên hỏng giữ escrow 20-35+ phút dù chain
+# cho lấy lại từ phút 10. RECOVER_AFTER_SEC giữ cho luật "chain không có kênh -> giao dịch mở chưa vào chain" (#335):
+# đọc chain chậm không được làm bỏ nhầm kênh thật.
+RECOVER_FIRST_SEC = 690
 RECOVER_AFTER_SEC = 20 * 60
-RECOVER_RETRY_SEC = 30 * 60
+RECOVER_RETRY_SEC = 10 * 60
 RECOVER_MAX_TRIES = 6
 RECOVER_RPC = {"testnet": "wss://testnet.flop.network", "devnet": "wss://rpc.devnet.flop.network"}
 RECOVER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "flop_recover.mjs")
@@ -193,6 +303,8 @@ CHAIN_SCAN_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fl
 CHAIN_SCAN_ENV = ("FLOP_SCAN_RPC", "FLOP_SCAN_ADDR", "FLOP_SCAN_WINDOWS", "FLOP_SCAN_MAX_TX", "FLOP_SCAN_RPC_TIMEOUT_MS")
 CHAIN_SCAN_MAX_WINDOWS = 12        # khung giờ (phiên bị ngắt) mỗi lần quét chain, mới nhất trước
 CHAIN_SCAN_SEC = 1800
+ORPHAN_CHAIN_AFTER_SEC = 300           # khoản giữ (lúc CLI bị ngắt, đã quá hạn chót ack) quá chừng này mà explorer
+                                       # (đang chạy) vẫn không có kênh -> đọc chain
 CHAIN_SCAN_MAX_TX = 60
 FINALIZE_RETRY_SEC = 86400
 FINALIZE_MAX_TRIES = 3
@@ -538,6 +650,65 @@ def rpc_not_ready_reason(call, now_ms) -> str:
     return ""
 
 
+# PHÍ MẠNG THEO ĐỘ TẮC: phí giao dịch = hệ số phí (TransactionPayment::NextFeeMultiplier, tự tăng khi block đầy) x phần
+# theo weight. Testnet 03-04/12: hệ số từ ~4 lên 130-330 (thay đổi từng phút) -> phí forceOpen 0.034 -> 2.51 FLOP, cùng
+# weight; openChannelWithProfiledOffer ~1.4 lần forceOpen. Voucher = escrow, nên mỗi FLOP phí là một voucher mất.
+# Agent mở kênh LÚC PHÍ THẤP: ước tính <= FLOP_DIRECT_FEE_MAX thì mở; cao hơn thì chờ lượt sau, nhưng chờ quá
+# FLOP_DIRECT_FEE_WAIT_H giờ (tính từ lúc ví có tiền để chi) thì mở luôn — faucet chỉ cấp lại khi đã chi kể từ lần trước.
+# Escrow (FLOP_DIRECT_MAX_FLOP cố định) thu cho vừa số dư sau phí, không gọi CLI để nhận "không đủ tiền trả phí".
+FEE_MULT_KEY = "0x3f1467a096bcd71a5b6a0c8155e208103f2edf3bdf381debe331ab7446addfdc"  # TransactionPayment.NextFeeMultiplier
+FEE_PER_MULT = Decimal("0.011")      # FLOP phí MỞ kênh mỗi đơn vị hệ số (đo 04/12 theo hệ số block cha: forceOpen
+                                     # 0.00792, openChannelWithProfiledOffer 0.01107, timeout 0.01502)
+DEFAULT_FEE_MAX = Decimal("0.3")     # FLOP_DIRECT_FEE_MAX (0 = không chờ phí thấp)
+DEFAULT_FEE_WAIT_H = 16              # FLOP_DIRECT_FEE_WAIT_H
+FEE_SAFETY = Decimal("1.25")         # escrow chừa phí ước tính x hệ số này (hệ số đổi giữa lúc đọc và lúc vào block)
+# Kênh hỏng: lấy lại escrow cần MỘT giao dịch nữa (timeout ~1.36 lần phí mở theo offer, đắt nhất trong các đường hoàn)
+# do CHÍNH ví trả phí. Mở kênh đến cạn ví thì kênh hỏng nằm khoá tới khi ví có tiền lại — mà faucet có thể chỉ cấp lại
+# khi ví đã có phiên chi thành công. Escrow luôn chừa đủ phí hoàn (x REFUND_SAFETY vì phải trả sau 10-20 phút, hệ số
+# có thể đã lên). Phần chừa không mất: phiên PAID thì nó ở lại ví, thành escrow của phiên hôm sau.
+REFUND_FEE_RATIO = Decimal("1.4")
+REFUND_SAFETY = Decimal("1.5")
+MIN_FIT_ESCROW = Decimal("0.5")      # escrow thu nhỏ theo số dư dưới mức này thì thôi (= mức chi tối thiểu để faucet
+                                     # cấp lại, minimumRefillSpendFlop)
+
+
+def fee_per_mult() -> Decimal:
+    raw = _env("FLOP_DIRECT_FEE_PER_MULT")
+    try:
+        v = Decimal(raw) if raw else FEE_PER_MULT
+        return v if v.is_finite() and v > 0 else FEE_PER_MULT
+    except (ArithmeticError, ValueError):
+        return FEE_PER_MULT
+
+
+def fee_gate_cfg():
+    """(phí tối đa FLOP — 0 = tắt chờ, số giây chờ tối đa)."""
+    try:
+        fmax = Decimal(_env("FLOP_DIRECT_FEE_MAX") or DEFAULT_FEE_MAX)
+        fmax = fmax if fmax.is_finite() and fmax >= 0 else DEFAULT_FEE_MAX
+    except (ArithmeticError, ValueError):
+        fmax = DEFAULT_FEE_MAX
+    try:
+        wait_h = float(_env("FLOP_DIRECT_FEE_WAIT_H") or DEFAULT_FEE_WAIT_H)
+        wait_h = wait_h if 0 <= wait_h <= 23 else DEFAULT_FEE_WAIT_H
+    except ValueError:
+        wait_h = DEFAULT_FEE_WAIT_H
+    return fmax, int(wait_h * 3600)
+
+
+def chain_open_fee(call):
+    """Phí ước tính (FLOP, Decimal) cho MỘT giao dịch mở kênh, theo hệ số phí hiện tại trên chain; lỗi -> None.
+    `call(method, params)` -> result JSON-RPC. Chỉ đọc storage, không tốn phí."""
+    try:
+        raw = call("state_getStorage", [FEE_MULT_KEY])
+        mult = Decimal(int.from_bytes(bytes.fromhex(str(raw)[2:])[:16], "little")) / Decimal(10) ** 18
+    except Exception:
+        return None
+    if not mult.is_finite() or mult <= 0:
+        return None
+    return mult * fee_per_mult()
+
+
 def rpc_timeout_ms() -> int:
     """FLOP_DIRECT_RPC_TIMEOUT_MS (số nguyên ms, kẹp [10 000, 180 000]); trống/sai -> 60 000."""
     raw = _env("FLOP_DIRECT_RPC_TIMEOUT_MS")
@@ -790,10 +961,11 @@ def pace_limit(cfg: dict, now: int, salt: str = "") -> tuple[float, bool]:
 
 _DURABLE_TOP = ("day", "unknown_until", "wait_until", "wait_why", "prompt_idx", "miner_idx", "gnpt", "stats",
                 "last_attempt", "orphan_since", "orphan_last", "done", "unknown_escrow", "attempt", "rev",
-                "chain_scan_at", "chain_closed", "runtime_old_alerted", "image")
+                "chain_scan_at", "chain_closed", "runtime_old_alerted", "image", "min_escrow_alerted",
+                "fail_run", "fee_wait")
 _DURABLE_MINER = ("unknown_until", "wait_until", "wait_why", "cap", "sessions", "unknown_nonce", "unknown_since",
                   "unknown_escrow", "unknown_day", "fail_streak", "probe_at", "last_used", "health", "own_ok",
-                  "own_fail", "rate")
+                  "own_fail", "rate", "own_hist")
 _PENDING_CORE = ("channel", "ts", "network", "miner", "error", "alerted", "force", "fin_tries", "fin_at", "fin_tx",
                  "fin_alerted", "max_flop", "rec_at", "rec_tries", "rec_tx", "hold", "chain_final")
 _PENDING_LEARN = ("model", "model_hash", "ptok", "completion_tokens")
@@ -807,7 +979,7 @@ def durable_view(g: dict, level: int = 0) -> dict:
     (kênh lỗi luôn giữ — chúng chặn miner đang có thể khoá FLOP), mỗi mức bỏ thêm 5."""
     g = g if isinstance(g, dict) else {}
     out = {k: g[k] for k in _DURABLE_TOP if k in g and not (level >= 1 and k == "stats")}
-    out["miners"] = {k: {f: v[f] for f in _DURABLE_MINER if f in v and not (level >= 1 and f in ("health", "rate"))}
+    out["miners"] = {k: {f: v[f] for f in _DURABLE_MINER if f in v and not (level >= 1 and f in ("health", "rate", "own_hist"))}
                      for k, v in (g.get("miners") or {}).items() if isinstance(v, dict)}
     out["miners"] = {k: v for k, v in out["miners"].items() if v}
     fields = _PENDING_CORE + (() if level >= 1 else _PENDING_LEARN)
@@ -1147,6 +1319,38 @@ def miner_paid_rate(rows, now: int, max_escrow=None) -> tuple:
     return count(False)
 
 
+def own_note(ms: dict, miner, ok: bool, ts: int) -> None:
+    """Ghi một kết cục kênh của CHÍNH VÍ với miner (True = PAID, False = hoàn tiền)."""
+    if not miner or not isinstance(ms, dict):
+        return
+    st = ms.setdefault(_mkey(miner), {})
+    if not isinstance(st, dict):
+        return
+    hist = [h for h in (st.get("own_hist") or []) if isinstance(h, list) and len(h) == 2]
+    st["own_hist"] = (hist + [[int(ts), 1 if ok else 0]])[-OWN_HIST_KEEP:]
+
+
+def own_rate(st: dict, now: int) -> tuple:
+    """(PAID, kết cục) của chính ví với miner trong OWN_HISTORY_SEC."""
+    hist = [h for h in ((st or {}).get("own_hist") or []) if isinstance(h, list) and len(h) == 2]
+    recent = [h for h in hist if 0 <= now - int(h[0] or 0) <= OWN_HISTORY_SEC]
+    return sum(1 for h in recent if h[1]), len(recent)
+
+
+def miner_status_bad(info) -> str:
+    """Lý do miner HỎNG RÕ RÀNG theo explorer (/api/miners/<addr>), hoặc ''. Không có dữ liệu -> ''."""
+    if not isinstance(info, dict):
+        return ""
+    if info.get("blacklisted") is True:
+        return "blacklisted"
+    if info.get("isActive") is False:
+        return "không active"
+    av = info.get("availability")
+    if isinstance(av, str) and av and av.lower() not in _MINER_OK_AVAIL:
+        return f"availability={av[:20]}"
+    return ""
+
+
 def rate_tier(rate) -> int:
     """Bậc 0..10 từ (PAID, kết cục) đã làm trơn; không có dữ liệu -> 5 (trung tính)."""
     try:
@@ -1350,6 +1554,10 @@ def _close_refunded(g: dict, ms: dict, p: dict, now: int, escrow=None) -> None:
     st["refunded"] = int(st.get("refunded") or 0) + 1
     g["stats"] = st
     _release_session_hold(ms, p)
+    own_note(ms, p.get("miner"), False, now)
+    if not p.get("error"):
+        # Kênh phiên đã báo "xong" mà rốt cuộc bị hoàn. Kênh LỖI / mồ côi đã được đếm lúc phiên thất bại — không đếm lại.
+        breaker_fail(g, p.get("miner"), f"kênh {str(p.get('channel') or '')[:12]}… bị hoàn (không PAID)", now)
     _mark_done(g, p["channel"])
     today = time.strftime("%Y-%m-%d", time.gmtime(now))
     dd = g.get("day") if isinstance(g.get("day"), dict) else {}
@@ -1367,7 +1575,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
              clock=time.time, offers_fn=None, price_fn=None, miner_cap_fn=None, balance_fn=None,
              indexer_url=None, own_channels_fn=None, checkpoint=None, spend_room=None, booked_fn=None,
              nonce_fn=None, rpc_ready_fn=None, own_txs_fn=None, miner_channels_fn=None,
-             chain_channels_fn=None, ready_fn=None) -> dict:
+             chain_channels_fn=None, ready_fn=None, miner_info_fn=None, fee_fn=None) -> dict:
     """Một nhịp mua trực tiếp: tối đa FLOP_DIRECT_MAX_PER_RUN phiên, xoay vòng các miner. Trả {"outcome", ...};
     KHÔNG ném lỗi. `book_fn(amount, channel_id, model, escrow=)` ghi sổ (None = chạy tập devnet, không ghi).
     `fetch_channel(channel_id)` -> dict explorer | None. `offers_fn(miner, model_hash)` -> các dòng
@@ -1407,6 +1615,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
 
     `ready_fn(miner)` -> '' khi endpoint miner trả lời info-proof sẵn sàng (miner_ready) | lý do: gọi ngay trước mỗi
     phiên; không sẵn sàng thì bỏ qua miner đó NOT_READY_BACKOFF_SEC (không tính là lỗi phiên), thử miner kế.
+
+    `fee_fn()` -> phí ước tính (FLOP) của một giao dịch mở kênh lúc này | None (chain_open_fee): phí cao hơn
+    FLOP_DIRECT_FEE_MAX thì chờ lượt sau (tối đa FLOP_DIRECT_FEE_WAIT_H giờ), và escrow chừa đủ phí.
 
     `nonce_fn(address)` -> nonce ví trên chain | None. Đọc lúc bắt đầu mỗi phiên; khoản giữ "không rõ kết quả" được gỡ
     sớm (NONCE_RELEASE_SEC) khi nonce vẫn y nguyên = chain chứng minh không giao dịch nào của ví đã được ghi.
@@ -1507,64 +1718,73 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         g.pop("unknown_escrow", None)
     chain_rows = []
     if held_live and (own_channels_fn is not None or chain_channels_fn is not None):
-        rows, src, failed = [], "explorer", own_channels_fn is None
+        known = {_short(p["channel"]) for p in pending} | set(g.get("done") or [])
+        # Mỗi kênh chỉ thay cho MỘT khoản giữ mà nó khớp: cùng mạng, mở trong khoảng giờ của phiên bị ngắt, cùng miner
+        # (khoản giữ dạng cũ không có miner thì bỏ qua điều kiện này). Kênh không khớp khoản giữ nào KHÔNG được nhận.
+        holds = sorted(held_live, key=lambda h: int(h[0] or 0))
+
+        def _take(rows, src):
+            cands = []
+            for r in rows:
+                try:
+                    cid = str(r.get("channelId") or "")
+                    opened = int(r.get("openedAt") or 0) // 1000
+                except (AttributeError, TypeError, ValueError):
+                    continue
+                if not _CHANNEL_RE.match(cid) or _short(cid) in known or opened <= 0:
+                    continue
+                if r.get("agent") and not fg.same_account(r.get("agent"), addr):
+                    continue
+                cands.append((opened, cid, r))
+            for opened, cid, r in sorted(cands, key=lambda x: x[0]):
+                rm = str(r.get("miner") or "")
+                j = next((j for j, h in enumerate(holds)
+                          if h[1] == network and _hold_window(h)[0] <= opened <= _hold_window(h)[1]
+                          and not (len(h) >= 4 and h[3] and rm and not fg.same_account(h[3], rm))), None)
+                if j is None:
+                    continue
+                h = holds.pop(j)
+                rec = {"channel": cid.lower(), "ts": opened or now, "network": network,
+                       "miner": rm, "error": f"mồ côi (CLI bị ngắt, tìm lại qua {src})"}
+                if h[0]:
+                    # Khoản giữ 6 giờ của ĐÚNG phiên này (unknown_since của miner == ts khoản giữ): kênh có kết cục trên
+                    # chain (hoàn / trả) thì gỡ luôn, không chặn miner đủ 6 giờ (30/11: 4 miner bị giữ dù cọc đã lấy lại).
+                    rec["hold"] = int(h[0])
+                esc = _flop(r.get("escrow"))
+                if esc:
+                    rec["max_flop"] = _flop_str(esc)   # escrow THẬT (cổng gateway trừ đúng số, không lấy trần)
+                pending.append(rec)
+                known.add(_short(cid))
+                alert(f"⚠️ FLOP direct: tìm thấy kênh {cid[:18]}… của ví mình mà CLI không báo id (lượt bị ngắt) — đã đưa "
+                      "vào theo dõi; PAID thì ghi sổ, còn mở thì chặn miner đó tới khi xong.")
+
+        rows, failed = [], own_channels_fn is None
         if own_channels_fn is not None:
             try:
                 rows = own_channels_fn(addr) or []
             except Exception as e:
                 failed = True
                 log(f"[direct] tìm kênh mồ côi lỗi ({type(e).__name__}) — thử lại lượt sau")
-        if failed and chain_channels_fn is not None and now - int(g.get("chain_scan_at") or 0) >= CHAIN_SCAN_SEC \
+        if not failed:
+            _take(rows, "explorer")
+        # Đọc thẳng chain khi explorer lỗi, HOẶC explorer trả lời nhưng vẫn không có kênh của một khoản giữ đã quá
+        # ORPHAN_CHAIN_AFTER_SEC: kênh force-open miner KHÔNG nhận (PendingAck) không hiện trên explorer (01/12: kênh
+        # 0x4183… của edge-12 — explorer 404, 2 FLOP khoá, trần ngày bị giữ) nên trước đây không bao giờ được tìm thấy và
+        # lấy lại. Chậm (~30-60 s) nên có nhịp riêng; khung giờ của từng khoản giữ (nới lệch đồng hồ), mới nhất trước.
+        late = holds if failed else [h for h in holds if now - int(h[0] or 0) >= ORPHAN_CHAIN_AFTER_SEC]
+        if late and chain_channels_fn is not None and now - int(g.get("chain_scan_at") or 0) >= CHAIN_SCAN_SEC \
                 and (deadline is None or clock() + 400 < deadline):
-            # Explorer lỗi: đọc thẳng chain trong khung giờ của từng khoản giữ (nới lệch đồng hồ), mới nhất trước —
-            # chậm (~30-60 s) nên có nhịp riêng.
             g["chain_scan_at"] = now
             wins = [(_hold_window(h)[0] - ORPHAN_MATCH_SKEW_SEC, _hold_window(h)[1] + ORPHAN_MATCH_SKEW_SEC)
-                    for h in sorted(held_live, key=lambda h: -int(h[0] or 0))[:CHAIN_SCAN_MAX_WINDOWS]]
+                    for h in sorted(late, key=lambda h: -int(h[0] or 0))[:CHAIN_SCAN_MAX_WINDOWS]]
             try:
-                rows, src = list(chain_channels_fn(addr, wins) or []), "chain"
-                chain_rows = rows
-                log(f"[direct] explorer lỗi — đọc chain: {len(rows)} kênh ví trong {len(wins)} khung phiên bị ngắt")
+                chain_rows = list(chain_channels_fn(addr, wins) or [])
+                log(f"[direct] {'explorer lỗi' if failed else 'explorer không có kênh của phiên bị ngắt'} — đọc chain: "
+                    f"{len(chain_rows)} kênh ví trong {len(wins)} khung phiên bị ngắt")
+                _take(chain_rows, "chain")
             except Exception as e:
-                rows = []
+                chain_rows = []
                 log(f"[direct] tìm kênh mồ côi trên chain lỗi ({str(e)[:120] or type(e).__name__}) — thử lại sau")
-        known = {_short(p["channel"]) for p in pending} | set(g.get("done") or [])
-        cands = []
-        for r in rows:
-            try:
-                cid = str(r.get("channelId") or "")
-                opened = int(r.get("openedAt") or 0) // 1000
-            except (AttributeError, TypeError, ValueError):
-                continue
-            if not _CHANNEL_RE.match(cid) or _short(cid) in known or opened <= 0:
-                continue
-            if r.get("agent") and not fg.same_account(r.get("agent"), addr):
-                continue
-            cands.append((opened, cid, r))
-        # Mỗi kênh chỉ thay cho MỘT khoản giữ mà nó khớp: cùng mạng, mở trong khoảng giờ của phiên bị ngắt, cùng miner
-        # (khoản giữ dạng cũ không có miner thì bỏ qua điều kiện này). Kênh không khớp khoản giữ nào KHÔNG được nhận.
-        holds = sorted(held_live, key=lambda h: int(h[0] or 0))
-        for opened, cid, r in sorted(cands, key=lambda x: x[0]):
-            rm = str(r.get("miner") or "")
-            j = next((j for j, h in enumerate(holds)
-                      if h[1] == network and _hold_window(h)[0] <= opened <= _hold_window(h)[1]
-                      and not (len(h) >= 4 and h[3] and rm and not fg.same_account(h[3], rm))), None)
-            if j is None:
-                continue
-            h = holds.pop(j)
-            rec = {"channel": cid.lower(), "ts": opened or now, "network": network,
-                   "miner": rm, "error": f"mồ côi (CLI bị ngắt, tìm lại qua {src})"}
-            if h[0]:
-                # Khoản giữ 6 giờ của ĐÚNG phiên này (unknown_since của miner == ts khoản giữ): kênh có kết cục trên chain
-                # (hoàn / trả) thì gỡ luôn, không chặn miner đủ 6 giờ (30/11: 4 miner bị giữ dù cọc đã lấy lại xong).
-                rec["hold"] = int(h[0])
-            esc = _flop(r.get("escrow"))
-            if esc:
-                rec["max_flop"] = _flop_str(esc)       # escrow THẬT (cổng gateway trừ đúng số, không lấy trần)
-            pending.append(rec)
-            known.add(_short(cid))
-            alert(f"⚠️ FLOP direct: tìm thấy kênh {cid[:18]}… của ví mình mà CLI không báo id (lượt bị ngắt) — đã đưa vào "
-                  "theo dõi; PAID thì ghi sổ, còn mở thì chặn miner đó tới khi xong.")
         if len(holds) != len(held_live):
             g["unknown_escrow"] = holds                # kênh đã tìm thấy thay cho khoản giữ của nó
 
@@ -1656,7 +1876,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             # Explorer lỗi mà kênh LỖI đã quá hạn: vẫn thử lấy lại escrow — flop_recover.mjs đọc kênh trên chain (block
             # đã chốt) và chỉ gọi expireForceOpen/timeout khi chain cho phép; kênh đang settle/đã đóng thì không đụng.
             if (chain_channels_fn is not None and p.get("error") and not p.get("rec_tx") and not p.get("chain_final")
-                    and now - int(p.get("ts") or now) >= RECOVER_AFTER_SEC
+                    and now - int(p.get("ts") or now) >= RECOVER_FIRST_SEC
                     and now - int(p.get("rec_at") or 0) >= RECOVER_RETRY_SEC
                     and int(p.get("rec_tries") or 0) < RECOVER_MAX_TRIES):
                 to_recover.append(p["channel"])
@@ -1690,6 +1910,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             g["stats"] = st
             _learn(g, ms, p, info)
             _release_session_hold(ms, p)
+            own_note(ms, p.get("miner"), True, now)
+            breaker_ok(g)
             _mark_done(g, p["channel"])
             log(f"[direct] kênh {p['channel'][:12]}… đã settle đứng tên ví mình: {float(amount):.6g} FLOP"
                 + ("" if book_fn else " (" + network + ", không ghi sổ)"))
@@ -1727,7 +1949,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     to_finalize.append(p["channel"])
                 keep.append(p)
                 continue
-            if (age >= RECOVER_AFTER_SEC and kind in ("open", "missing") and not p.get("rec_tx")
+            if (age >= RECOVER_FIRST_SEC and kind in ("open", "missing") and not p.get("rec_tx")
                     and now - int(p.get("rec_at") or 0) >= RECOVER_RETRY_SEC
                     and int(p.get("rec_tries") or 0) < RECOVER_MAX_TRIES):
                 to_recover.append(p["channel"])        # quá hạn mà chưa xong: thử lấy lại escrow (chain tự kiểm hạn)
@@ -1918,6 +2140,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         return done("hold_unknown", reason="lượt trước không rõ kết quả — chờ đối soát trước khi mở kênh mới")
     if int(g.get("wait_until") or 0) > now:
         return done("backoff", reason=f"nghỉ tới {g['wait_until']} ({g.get('wait_why', '')})")
+    if breaker_check(g, now, alert, log):                            # kênh bị hoàn lúc đối soát cũng tính
+        return done("fail_breaker", reason=str((g.get("fail_run") or {}).get("last") or "") or None)
     if not plist:
         return done("unconfigured", reason="chưa có đề bài (FLOP_GATEWAY_PROMPTS / FLOP_KIBBLE_REQUEST_QUESTIONS)")
     waiting_index = [p for p in keep if not p.get("error")]
@@ -2002,7 +2226,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         return (f"chạm trần chi chung mỗi ngày (FLOP_MAX_SPEND_PER_DAY, cả gateway lẫn mua trực tiếp): còn "
                 f"{_flop_str(max(Decimal(0), combined_left()))} FLOP")
 
-    bal = {"read": False, "avail": None}                 # số dư đọc MỘT lần mỗi lượt, trừ dần escrow đã đưa CLI
+    bal = {"read": False, "avail": None, "fee": Decimal(0)}  # số dư đọc MỘT lần mỗi lượt, trừ dần escrow đã đưa CLI
 
     def avail():
         if not bal["read"]:
@@ -2011,14 +2235,15 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 try:
                     b = balance_fn(addr)
                     if b is not None:
-                        bal["avail"] = Decimal(str(b)) - cfg["fee_reserve"]
+                        bal["avail"] = Decimal(str(b)) - cfg["fee_reserve"] - bal["fee"]
                         out["balance"] = float(b)
                 except Exception as e:
                     log(f"[direct] đọc số dư ví lỗi ({type(e).__name__}) — không thu escrow theo số dư lượt này")
         return bal["avail"]
 
     def low_reason(need):
-        return (f"số dư khả dụng {_flop_str(max(Decimal(0), avail()))} FLOP (đã chừa {_flop_str(cfg['fee_reserve'])} "
+        kept = cfg["fee_reserve"] + bal["fee"]
+        return (f"số dư khả dụng {_flop_str(max(Decimal(0), avail()))} FLOP (đã chừa {_flop_str(kept.quantize(Decimal('0.0001')))} "
                 f"phí) < {_flop_str(Decimal(str(need)))} FLOP cần cho một phiên")
 
     offer_cache = {}
@@ -2038,6 +2263,34 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         if room <= 0 or room + 1e-9 < need:
             return done(cap_kind, reason=cap_reason())
 
+    # Phí mạng: đọc MỘT lần mỗi lượt (trước khi đọc số dư, để escrow chừa đủ phí).
+    fee_est = None
+    if fee_fn is not None:
+        try:
+            fee_est = fee_fn()
+            fee_est = Decimal(str(fee_est)) if fee_est is not None else None
+        except Exception:
+            fee_est = None
+        if fee_est is not None and (not fee_est.is_finite() or fee_est < 0):
+            fee_est = None
+    if fee_est is not None:
+        bal["fee"] = fee_est * FEE_SAFETY + fee_est * REFUND_FEE_RATIO * REFUND_SAFETY   # phí mở + phí hoàn nếu hỏng
+        out["fee_est"] = float(fee_est)
+        fmax, wait_max = fee_gate_cfg()
+        av0 = avail()
+        if av0 is not None and av0 < MIN_FIT_ESCROW:
+            g.pop("fee_wait", None)               # chưa có tiền để chi: giờ chờ tính lại từ khi faucet về
+        elif fmax > 0 and fee_est > fmax:
+            fw = g.get("fee_wait") if isinstance(g.get("fee_wait"), dict) else {}
+            since = int(fw.get("since") or now)
+            if now - since < wait_max:
+                g["fee_wait"] = {"since": since, "fee": float(fee_est)}
+                left_h = (wait_max - (now - since)) / 3600
+                return done("fee_wait", reason=(f"phí mở kênh ~{fee_est:.3f} FLOP > {_flop_str(fmax)} — chờ phí thấp "
+                                                f"(còn tối đa {left_h:.1f}h rồi mở luôn)"))
+            log(f"[direct] phí mở kênh ~{fee_est:.3f} FLOP vẫn cao sau {(now - since) // 3600}h chờ — mở luôn "
+                "(faucet chỉ cấp lại khi ví đã chi)")
+
     # Thứ tự thử: xoay vòng như cũ, rồi xếp ỔN ĐỊNH theo sức khoẻ — đang trả > chưa rõ/mới > ngừng trả; trong nhóm "đang
     # trả", miner có kênh PAID GẦN NHẤT đứng trước. Xếp theo SỐ kênh PAID trong 3 giờ (trước đây) để miner chạy nhiều mà
     # vừa hỏng đứng đầu suốt 3 giờ (27/11: 5FJ34C7r 21 PAID, chết từ 17:30Z, vẫn được thử trước 5FZAzdnV đang trả đều);
@@ -2047,17 +2300,39 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     if len(rr) > 1 and miner_channels_fn is not None and _health_on():
         _rank = {"ok": 0, "unknown": 1, "new": 1, "stale": 2}
         def _tier(st_m):
-            # Tỉ lệ PAID đã lưu (đọc lượt này, hoặc lượt trước khi explorer sập, còn trong HEALTH_CACHE_SEC).
+            # Tỉ lệ PAID đã lưu (đọc lượt này, hoặc lượt trước khi explorer sập, còn trong HEALTH_CACHE_SEC), trộn với
+            # kết cục của chính ví (OWN_WEIGHT).
             r = st_m.get("rate")
             try:
                 fresh = 0 <= now - int(r[2]) <= HEALTH_CACHE_SEC
             except (TypeError, ValueError, IndexError):
                 fresh = False
-            return rate_tier(r) if fresh else 5
+            net = rate_tier(r) if fresh else 5
+            own = rate_tier(own_rate(st_m, now))
+            return round((1 - OWN_WEIGHT) * net + OWN_WEIGHT * own, 2)
+
+        _status = {}
+
+        def _bad(m):
+            # Trạng thái explorer của miner, MỘT lần mỗi lượt; explorer sập thì không chấm.
+            k = _mkey(m["miner"])
+            if k not in _status:
+                info = None
+                if miner_info_fn is not None and not _explorer["down"]:
+                    try:
+                        info = miner_info_fn(m["miner"])
+                    except Exception:
+                        info = None
+                _status[k] = miner_status_bad(info)
+                if _status[k]:
+                    log(f"[direct] miner {m['miner'][:8]}… trên explorer: {_status[k]} — xếp cuối")
+            return _status[k]
 
         def _order(m):
             h = health(m)
             st_m = mstate(m)
+            if _bad(m):
+                return (3, 1, 0, int(st_m.get("last_used") or 0))
             if h[0] == "ok" and h[3] is True and not int(st_m.get("fail_streak") or 0):
                 # khoẻ: tỉ lệ PAID cao trước; cùng bậc thì lần lượt, lâu chưa dùng trước
                 return (0, 0, -_tier(st_m), int(st_m.get("last_used") or 0))
@@ -2246,8 +2521,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 break
             av = avail()
             if av is not None and Decimal(max_flop) > av:
-                last = ("low_balance", low_reason(max_flop))
-                break
+                if plan is None and cfg["via"] != "offer" and av >= MIN_FIT_ESCROW:
+                    # Escrow cố định lớn hơn số dư sau phí: chi hết phần đang có bằng một phiên nhỏ hơn.
+                    max_flop = _flop_str(av.quantize(Decimal("0.01"), rounding=ROUND_DOWN))
+                    per_session = float(max_flop)
+                    log(f"[direct] số dư sau phí chỉ đủ escrow {max_flop} FLOP — thu phiên cho vừa")
+                else:
+                    last = ("low_balance", low_reason(max_flop))
+                    break
             # Lượt phải còn đủ thời gian cho CẢ thời hạn kênh (+ nạp keystore nếu chưa): bị ngắt trước khi SDK tự thu
             # hồi kênh hỏng là FLOP có thể khoá mà không ai gọi timeout.
             if deadline is not None and clock() + sess_timeout + (IMPORT_RESERVE_SEC if work is None else 0) + 30 > deadline:
@@ -2263,8 +2544,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 except Exception as e:
                     why = f"không kiểm được RPC ({type(e).__name__})"
                 if why:
-                    g.update(wait_until=now + RPC_BACKOFF_SEC, wait_why="rpc not ready")
-                    log(f"[direct] RPC chưa sẵn sàng để ký — {why}; nghỉ chung {RPC_BACKOFF_SEC // 60} phút")
+                    g.update(wait_until=now + RPC_LAG_BACKOFF_SEC, wait_why="rpc not ready")
+                    log(f"[direct] RPC chưa sẵn sàng để ký — {why}; nghỉ chung {RPC_LAG_BACKOFF_SEC // 60} phút "
+                        "(thử lại lượt kế tiếp)")
                     last = ("rpc_down", why)
                     break
             # Keystore tạm: nạp MỘT lần cho cả lượt.
@@ -2307,6 +2589,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             ds = {"day": day, "escrow": round(float(ds["escrow"]) + per_session, 9)}
             g["day"] = ds
             g["last_attempt"] = now
+            g.pop("fee_wait", None)
             st["last_used"] = now
             if bal["avail"] is not None:
                 bal["avail"] -= Decimal(max_flop)
@@ -2339,6 +2622,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                       f"kênh mà không biết id. Ngừng miner này {UNKNOWN_HOLD_SEC // 3600}h; kiểm ví {addr[:8]}… trên "
                       "explorer/RPC.")
                 last = ("unknown_outcome", "CLI quá giờ, không rõ kết quả")
+                breaker_fail(g, m["miner"], "CLI quá giờ, không rõ kết quả", now)
+                if breaker_check(g, now, alert, log):
+                    last = ("fail_breaker", "CLI quá giờ, không rõ kết quả")
+                    break
                 continue                               # quá giờ thường do RIÊNG miner đó (không xác nhận): miner khác vẫn thử
             if rc == 0:
                 res = last_json(so) or {}
@@ -2382,6 +2669,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 st["sessions"] = int(st.get("sessions") or 0) + 1
                 st.pop("fail_streak", None)
                 st["own_ok"] = now
+                breaker_ok(g)
                 log(f"[direct] phiên với miner {m['miner'][:8]}… xong, kênh {ch[:12]}… "
                     f"({res.get('completion_tokens') or '?'} token, escrow {max_flop}) — chờ explorer finalized để ghi sổ")
                 last = ("opened", "")
@@ -2395,11 +2683,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 + (f" — kênh {ch[:12]}…" if has_ch else ""))
             unsupported = "unknown option" in low or "unknown command" in low      # lỗi cú pháp: CLI chưa làm gì
             runtime_old = "unsupported runtime spec version" in low                # SDK từ chối runtime chain mới
+            below_min, min_need = min_escrow_hint(msg)                             # chain nâng escrow tối thiểu
             ambiguous = "outcome unknown" in low or "recovery failed" in low
             # Từ chối RÕ RÀNG trước khi có kênh: JSON ok:false không mơ hồ, lỗi cú pháp, hoặc Docker không khởi động được
             # container. Còn lại (thoát lỗi KHÔNG kèm JSON: container bị giết 137, Node crash...) = KHÔNG RÕ: CLI có thể đã
             # mở kênh trước khi chết. Trước đây nhánh này chỉ nghỉ 1 giờ, kênh (nếu có) không bao giờ được tìm lại.
-            refused = not ambiguous and (unsupported or runtime_old or err.get("ok") is False
+            refused = not ambiguous and (unsupported or runtime_old or below_min or err.get("ok") is False
                                          or _never_started(cmd, rc))
             if has_ch:
                 g["pending"] = g["pending"] + [{"channel": ch, "ts": now, "network": network, "miner": m["miner"],
@@ -2422,6 +2711,17 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                           "miner. Cần image CLI mới hơn (flop_direct.DEFAULT_IMAGE / FLOP_DIRECT_IMAGE).")
                 last = ("cli_outdated", msg)
                 break
+            if below_min and not has_ch:
+                g.update(wait_until=now + MIN_ESCROW_BACKOFF_SEC, wait_why="escrow below network minimum")
+                need = f" (tối thiểu ~{min_need.normalize():f} FLOP)" if min_need else ""
+                if g.get("min_escrow_alerted") != str(max_flop):
+                    g["min_escrow_alerted"] = str(max_flop)
+                    alert(f"⛔ FLOP direct: chain từ chối phiên escrow {max_flop} FLOP — dưới mức tối thiểu của mạng"
+                          f"{need}. Không mở được phiên nào (không mất FLOP); nghỉ chung "
+                          f"{MIN_ESCROW_BACKOFF_SEC // 60} phút/lần, không chặn miner. Cần nâng FLOP_DIRECT_MAX_FLOP. "
+                          f"Lỗi: {msg[:110]}")
+                last = ("escrow_below_min", msg)
+                break
             if unsupported:
                 g.update(wait_until=now + UNSUPPORTED_BACKOFF_SEC, wait_why="CLI unsupported option")
                 alert(f"⛔ FLOP direct: CLI không nhận tuỳ chọn ({msg[:120]}) — dừng 24h, kiểm phiên bản image/CLI.")
@@ -2440,6 +2740,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                           f"{msg[:120]}) — có thể đã mở kênh. Ngừng miner này {UNKNOWN_HOLD_SEC // 3600}h, tìm kênh của "
                           f"ví {addr[:8]}… trên explorer.")
                 last = ("unknown_outcome", msg)
+                breaker_fail(g, m["miner"], msg, now)
+                breaker_check(g, now, alert, log)
                 break                                  # "outcome unknown" thường do RPC/chain: miner kế cũng sẽ gặp
             if refused and not has_ch and any(x in low for x in _RPC_DOWN_MARKERS):
                 g.update(wait_until=now + RPC_BACKOFF_SEC, wait_why="rpc unreachable")
@@ -2455,6 +2757,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             if streak > 1:
                 log(f"[direct] miner {m['miner'][:8]}… lỗi {streak} lần liền — nghỉ {wait // 3600}h")
             last = ("no_offer" if "no live signed offer" in msg.lower() else "error", msg)
+            breaker_fail(g, m["miner"], msg, now)
+            if breaker_check(g, now, alert, log):
+                last = ("fail_breaker", msg)
+                break
     finally:
         if work:
             shutil.rmtree(work, ignore_errors=True)
