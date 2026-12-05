@@ -3891,6 +3891,19 @@ def test_escrow_always_leaves_the_refund_fee_in_the_wallet(monkeypatch):
         assert left >= fee * float(fd.REFUND_FEE_RATIO) - 1e-9          # vẫn trả được timeout khi kênh hỏng
 
 
+def test_refund_reserve_off_lets_a_small_wallet_open_at_a_higher_fee(monkeypatch):
+    _fixed_auto(monkeypatch)
+    monkeypatch.setenv("FLOP_DIRECT_FEE_RESERVE", "0.2")
+    monkeypatch.setenv("FLOP_DIRECT_FEE_MAX", "0")
+    cli = CLI()
+    r = step({}, cli, fee_fn=lambda: 1.2, balance_fn=lambda a: 3.07)           # có chừa phí hoàn: không đủ một phiên
+    assert r["outcome"] == "fee_wait" and cli.sessions() == []
+    monkeypatch.setenv("FLOP_DIRECT_REFUND_RESERVE", "off")
+    cli = CLI()
+    assert step({}, cli, fee_fn=lambda: 1.2, balance_fn=lambda a: 3.07)["outcome"] == "opened"
+    assert abs(float(_escrow(cli)) - (3.07 - 0.2 - 1.2 * float(fd.FEE_SAFETY))) < 0.011  # chỉ chừa phí mở
+
+
 def test_too_little_left_after_both_fees_waits_instead_of_reporting_no_funds(monkeypatch):
     _fixed_auto(monkeypatch)
     monkeypatch.setenv("FLOP_DIRECT_FEE_MAX", "0")
