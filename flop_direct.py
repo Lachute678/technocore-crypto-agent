@@ -668,6 +668,11 @@ FEE_SAFETY = Decimal("1.25")         # escrow chừa phí ước tính x hệ s�
 # có thể đã lên). Phần chừa không mất: phiên PAID thì nó ở lại ví, thành escrow của phiên hôm sau.
 REFUND_FEE_RATIO = Decimal("1.4")
 REFUND_SAFETY = Decimal("1.5")
+FAUCET_CYCLE_SEC = 26 * 3600         # faucet cấp lại mỗi 24h (+ chậm do faucet bận)
+FEE_STUCK_SEC = 20 * 3600            # có tiền mà phí quá cao để mở suốt chừng này, chu kỳ chưa chi: báo (fee_stuck)
+NEW_FUNDS_FLOP = Decimal("1")        # số dư tăng từ chừng này trở lên giữa hai lượt = tiền mới về: đồng hồ chờ phí tính lại
+FAUCET_LATE_SEC = 30 * 3600          # chu kỳ đã chi mà chừng này chưa có tiền mới (faucet cấp lại mỗi 24h): faucet_late
+FEE_LAST_MAX_AGE_SEC = 2 * 3600     # RPC lỗi: dùng phí đọc gần nhất nếu chưa quá chừng này
 MIN_FIT_ESCROW = Decimal("0.5")      # escrow thu nhỏ theo số dư dưới mức này thì thôi (= mức chi tối thiểu để faucet
                                      # cấp lại, minimumRefillSpendFlop)
 
@@ -962,7 +967,7 @@ def pace_limit(cfg: dict, now: int, salt: str = "") -> tuple[float, bool]:
 _DURABLE_TOP = ("day", "unknown_until", "wait_until", "wait_why", "prompt_idx", "miner_idx", "gnpt", "stats",
                 "last_attempt", "orphan_since", "orphan_last", "done", "unknown_escrow", "attempt", "rev",
                 "chain_scan_at", "chain_closed", "runtime_old_alerted", "image", "min_escrow_alerted",
-                "fail_run", "fee_wait")
+                "fail_run", "fee_wait", "fee_last")
 _DURABLE_MINER = ("unknown_until", "wait_until", "wait_why", "cap", "sessions", "unknown_nonce", "unknown_since",
                   "unknown_escrow", "unknown_day", "fail_streak", "probe_at", "last_used", "health", "own_ok",
                   "own_fail", "rate", "own_hist")
@@ -1335,6 +1340,19 @@ def own_rate(st: dict, now: int) -> tuple:
     hist = [h for h in ((st or {}).get("own_hist") or []) if isinstance(h, list) and len(h) == 2]
     recent = [h for h in hist if 0 <= now - int(h[0] or 0) <= OWN_HISTORY_SEC]
     return sum(1 for h in recent if h[1]), len(recent)
+
+
+def cycle_spent(g: dict, ms: dict, now: int, window: int) -> bool:
+    """Ví đã có chi TÍNH ĐƯỢC trong `window` giây: một kênh PAID (own_hist), hoặc một phiên CLI báo xong mà kênh còn
+    chờ đối soát. Phiên "xong" rồi bị HOÀN thì không tính — kênh hoàn không phải chi (và có thể không đủ để faucet cấp
+    lại)."""
+    paid = [int(h[0] or 0) for st in (ms or {}).values() if isinstance(st, dict)
+            for h in (st.get("own_hist") or []) if isinstance(h, list) and len(h) == 2 and h[1]]
+    if any(0 <= now - t < window for t in paid):
+        return True
+    waiting = any(isinstance(p, dict) and p.get("channel") and not p.get("error") for p in (g.get("pending") or []))
+    ok = max([int(st.get("own_ok") or 0) for st in (ms or {}).values() if isinstance(st, dict)] or [0])
+    return waiting and bool(ok) and 0 <= now - ok < window
 
 
 def miner_status_bad(info) -> str:
@@ -2258,13 +2276,15 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     # FLOP_DIRECT_MAX_FLOP) cần đủ cả phiên; escrow theo offer cần ít nhất `chunk` khi đang rải đều.
     if cfg["per_day"] > 0:
         fixed = cfg.get("max_flop") is not None and cfg.get("via") != "offer"
-        need = float(cfg["max_flop"]) if fixed else (chunk if paced else 0.0)
+        # Escrow cố định (đường force/auto) được thu cho vừa phần trần còn lại: chỉ cần chỗ cho phiên tối thiểu.
+        need = float(min(Decimal(str(cfg["max_flop"])), MIN_FIT_ESCROW)) if fixed else (chunk if paced else 0.0)
         room = float(limit) - float(ds["escrow"])
         if room <= 0 or room + 1e-9 < need:
             return done(cap_kind, reason=cap_reason())
 
     # Phí mạng: đọc MỘT lần mỗi lượt (trước khi đọc số dư, để escrow chừa đủ phí).
     fee_est = None
+    recheck_fw = None          # mở vì phí THẤP (không phải ép sau giờ chờ): đọc lại phí ngay trước khi gọi CLI
     if fee_fn is not None:
         try:
             fee_est = fee_fn()
@@ -2273,23 +2293,68 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             fee_est = None
         if fee_est is not None and (not fee_est.is_finite() or fee_est < 0):
             fee_est = None
+        fl = g.get("fee_last") if isinstance(g.get("fee_last"), dict) else {}
+        if fee_est is not None:
+            g["fee_last"] = {"v": float(fee_est), "ts": now}
+        elif fl.get("v") is not None and 0 <= now - int(fl.get("ts") or 0) <= FEE_LAST_MAX_AGE_SEC:
+            # RPC lỗi lượt này: dùng số đọc gần nhất thay vì coi như phí 0 (escrow 10 + phí thật -> thiếu tiền trả phí).
+            fee_est = Decimal(str(fl["v"]))
     if fee_est is not None:
         bal["fee"] = fee_est * FEE_SAFETY + fee_est * REFUND_FEE_RATIO * REFUND_SAFETY   # phí mở + phí hoàn nếu hỏng
         out["fee_est"] = float(fee_est)
         fmax, wait_max = fee_gate_cfg()
         av0 = avail()
-        if av0 is not None and av0 < MIN_FIT_ESCROW:
+        # "Có tiền để chi" xét số dư TRƯỚC phí: phí cao làm phần khả dụng âm KHÔNG phải ví trống — đồng hồ chờ phải
+        # chạy từ lúc faucet về, không phải từ lúc phí hạ xuống mức mở được.
+        raw = None if av0 is None else av0 + bal["fee"]
+        if raw is not None and raw < MIN_FIT_ESCROW:
             g.pop("fee_wait", None)               # chưa có tiền để chi: giờ chờ tính lại từ khi faucet về
-        elif fmax > 0 and fee_est > fmax:
+        else:
+            # CHU KỲ faucet = từ lúc ví có tiền (lượt đầu thấy đủ tiền, hoặc tiền mới về sau khi chu kỳ trước đã chi)
+            # tới lượt kế tiếp như thế. Mốc `since` giữ SUỐT chu kỳ — kể cả khi đã mở phiên: phiên rồi bị HOÀN thì đồng
+            # hồ chờ không tính lại từ lúc hoàn (05/12: ép mở lúc 12h hỏng, hoàn -> ép lại lúc ~24h, sau giờ faucet).
             fw = g.get("fee_wait") if isinstance(g.get("fee_wait"), dict) else {}
             since = int(fw.get("since") or now)
-            if now - since < wait_max:
-                g["fee_wait"] = {"since": since, "fee": float(fee_est)}
+            try:
+                prev_raw = Decimal(str(fw["raw"])) if fw.get("raw") is not None else None
+            except (ArithmeticError, ValueError, TypeError):
+                prev_raw = None
+            # Đã có chi TÍNH ĐƯỢC (PAID, hoặc phiên CLI xong còn chờ đối soát) kể từ mốc chu kỳ: không ép mở phần dư
+            # lúc phí cao, không báo fee_stuck — chỉ mở khi phí xuống thấp.
+            recent_ok = cycle_spent(g, ms, now, now - since + 1)
+            # Chu kỳ đã chi mà tiền MỚI về (faucet cấp lại): chu kỳ mới, đồng hồ chờ tính từ bây giờ. Escrow hoàn trong
+            # chu kỳ CHƯA chi không mở chu kỳ mới (vẫn phải chi trước lượt faucet sau).
+            if recent_ok and raw is not None and prev_raw is not None and raw >= prev_raw + NEW_FUNDS_FLOP:
+                since, recent_ok = now, False
+            high = fmax > 0 and fee_est > fmax
+            fw_new = {"since": since, "raw": float(raw) if raw is not None else fw.get("raw")}
+            g["fee_wait"] = dict(fw_new, fee=float(fee_est))
+            # Đã chi mà quá lâu không có tiền mới: faucet không cấp lại (claim lỗi / bị từ chối) — watchdog phải báo.
+            late = recent_ok and now - since >= FAUCET_LATE_SEC
+            late_reason = (f"chu kỳ faucet bắt đầu {(now - since) // 3600}h trước, đã chi, chưa thấy faucet cấp lại "
+                           "— kiểm tác vụ nhận faucet")
+            if high and (now - since < wait_max or recent_ok):
                 left_h = (wait_max - (now - since)) / 3600
+                if late:
+                    return done("faucet_late", reason=late_reason)
                 return done("fee_wait", reason=(f"phí mở kênh ~{fee_est:.3f} FLOP > {_flop_str(fmax)} — chờ phí thấp "
-                                                f"(còn tối đa {left_h:.1f}h rồi mở luôn)"))
-            log(f"[direct] phí mở kênh ~{fee_est:.3f} FLOP vẫn cao sau {(now - since) // 3600}h chờ — mở luôn "
-                "(faucet chỉ cấp lại khi ví đã chi)")
+                                                + ("(đã chi trong chu kỳ faucet này)" if recent_ok
+                                                   else f"(còn tối đa {max(0.0, left_h):.1f}h rồi mở luôn)")))
+            if av0 is not None and av0 < MIN_FIT_ESCROW:
+                # Có tiền nhưng chừa phí mở + phí hoàn xong không còn đủ một phiên: chờ phí xuống (hệ số dao động
+                # mạnh từng phút), KHÔNG báo "hết tiền" — trừ khi đã kẹt quá FEE_STUCK_SEC mà chu kỳ chưa có chi
+                # (faucet sắp/đã không cấp lại): fee_stuck, watchdog báo.
+                if late:
+                    return done("faucet_late", reason=late_reason)
+                stuck = now - since >= FEE_STUCK_SEC and not recent_ok
+                return done("fee_stuck" if stuck else "fee_wait", reason=(f"phí mở kênh ~{fee_est:.3f} FLOP: chừa phí mở + phí hoàn thì "
+                                                f"{_flop_str(max(Decimal(0), raw).quantize(Decimal('0.01')))} FLOP "
+                                                "không còn đủ một phiên — chờ phí xuống"))
+            if high:
+                log(f"[direct] phí mở kênh ~{fee_est:.3f} FLOP vẫn cao sau {(now - since) // 3600}h chờ — mở luôn "
+                    "(faucet chỉ cấp lại khi ví đã chi)")
+            elif fmax > 0:
+                recheck_fw = fw_new
 
     # Thứ tự thử: xoay vòng như cũ, rồi xếp ỔN ĐỊNH theo sức khoẻ — đang trả > chưa rõ/mới > ngừng trả; trong nhóm "đang
     # trả", miner có kênh PAID GẦN NHẤT đứng trước. Xếp theo SỐ kênh PAID trong 3 giờ (trước đây) để miner chạy nhiều mà
@@ -2512,21 +2577,39 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 last = ("unconfigured", "chưa có FLOP_DIRECT_MAX_FLOP và không đọc được offer để định escrow")
                 break
             per_session = float(max_flop)
-            if cfg["per_day"] > 0 and float(ds["escrow"]) + per_session > limit + 1e-9:
-                last = (cap_kind, cap_reason())
-                break
-            left_c = combined_left()
-            if left_c is not None and Decimal(max_flop) > left_c:
-                last = ("daily_cap", combined_reason())
-                break
-            av = avail()
-            if av is not None and Decimal(max_flop) > av:
-                if plan is None and cfg["via"] != "offer" and av >= MIN_FIT_ESCROW:
-                    # Escrow cố định lớn hơn số dư sau phí: chi hết phần đang có bằng một phiên nhỏ hơn.
-                    max_flop = _flop_str(av.quantize(Decimal("0.01"), rounding=ROUND_DOWN))
+            if plan is None and cfg["max_flop"] is not None and cfg["via"] != "offer":
+                # Escrow cố định (FLOP_DIRECT_MAX_FLOP là TRẦN): thu phiên cho vừa giới hạn chặt nhất — trần ngày còn lại,
+                # trần chung, số dư sau phí — thay vì bỏ cả phiên. Dưới MIN_FIT_ESCROW thì dừng với lý do của giới hạn đó.
+                fit, why = Decimal(str(max_flop)), None
+                if cfg["per_day"] > 0:
+                    room_d = Decimal(str(limit)) - Decimal(str(ds["escrow"]))
+                    if room_d < fit:
+                        fit, why = room_d, (cap_kind, cap_reason())
+                left_c = combined_left()
+                if left_c is not None and left_c < fit:
+                    fit, why = left_c, ("daily_cap", combined_reason())
+                av = avail()
+                if av is not None and av < fit:
+                    # Escrow cố định là TRẦN: thiếu tiền nghĩa là dưới phiên TỐI THIỂU, không phải dưới MAX_FLOP.
+                    fit, why = av, ("low_balance", low_reason(min(Decimal(str(max_flop)), MIN_FIT_ESCROW)))
+                if why is not None:
+                    if fit < MIN_FIT_ESCROW:
+                        last = why
+                        break
+                    max_flop = _flop_str(fit.quantize(Decimal("0.01"), rounding=ROUND_DOWN))
                     per_session = float(max_flop)
-                    log(f"[direct] số dư sau phí chỉ đủ escrow {max_flop} FLOP — thu phiên cho vừa")
-                else:
+                    log(f"[direct] {'số dư sau phí' if why[0] == 'low_balance' else 'phần trần còn lại'} chỉ đủ "
+                        f"escrow {max_flop} FLOP — thu phiên cho vừa")
+            else:
+                if cfg["per_day"] > 0 and float(ds["escrow"]) + per_session > limit + 1e-9:
+                    last = (cap_kind, cap_reason())
+                    break
+                left_c = combined_left()
+                if left_c is not None and Decimal(max_flop) > left_c:
+                    last = ("daily_cap", combined_reason())
+                    break
+                av = avail()
+                if av is not None and Decimal(max_flop) > av:
                     last = ("low_balance", low_reason(max_flop))
                     break
             # Lượt phải còn đủ thời gian cho CẢ thời hạn kênh (+ nạp keystore nếu chưa): bị ngắt trước khi SDK tự thu
@@ -2579,6 +2662,23 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             if cfg.get("max_duration"):
                 cmd += ["--max-duration", str(int(cfg["max_duration"]))]
             cmd += ["--via", cfg["via"]]
+            # Hệ số phí dao động mạnh: 05/12 đo trên chain, sau lúc phí <= 0.6 thì ~60 giây sau phí trung vị đã 1.69,
+            # mà giữa lần đọc ở chốt phí và lúc CLI gửi giao dịch còn chọn miner (đọc explorer, có khi cả phút) và nạp
+            # khoá (kéo image). Đọc lại NGAY trước khi gọi CLI (CLI gửi giao dịch trong ~20 giây): phí đã vượt ngưỡng thì
+            # bỏ lượt này, giữ nguyên đồng hồ chờ. Đọc lỗi thì dùng số đọc ở chốt (mới vài chục giây).
+            if recheck_fw is not None and fee_fn is not None:
+                try:
+                    f2 = fee_fn()
+                    f2 = Decimal(str(f2)) if f2 is not None else None
+                except Exception:
+                    f2 = None
+                if f2 is not None and f2.is_finite() and f2 >= 0:
+                    out["fee_recheck"] = float(f2)
+                    if f2 > fmax:
+                        g["fee_wait"] = dict(recheck_fw, fee=float(f2))
+                        last = ("fee_wait", f"phí mở kênh vừa lên ~{f2:.3f} FLOP > {_flop_str(fmax)} ngay trước khi mở "
+                                            "— chờ phí thấp lượt sau")
+                        break
             hp = health(m)
             if hp[0] == "stale":
                 # Chỉ tính là đã thăm dò khi THẬT SỰ gọi CLI mở phiên: dừng ở chốt trước (RPC chưa sẵn sàng, trần ngày,
@@ -2589,7 +2689,6 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             ds = {"day": day, "escrow": round(float(ds["escrow"]) + per_session, 9)}
             g["day"] = ds
             g["last_attempt"] = now
-            g.pop("fee_wait", None)
             st["last_used"] = now
             if bal["avail"] is not None:
                 bal["avail"] -= Decimal(max_flop)
@@ -2770,4 +2869,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     if out["opened"]:
         return done("opened", channel=out["sessions"][-1]["channel"],
                     reason=(None if last[0] == "opened" else f"dừng: {last[1]}"))
+    if last[0] == "low_balance":
+        # Ví cạn SAU khi đã chi thành công trong ~một chu kỳ faucet: đang chờ faucet cấp lại — đúng thiết kế, không
+        # phải "không chi được" (watchdog không báo). Lâu hơn thế mà vẫn cạn thì faucet không về: giữ low_balance.
+        if cycle_spent(g, ms, now, FAUCET_CYCLE_SEC):
+            return done("faucet_wait", reason=last[1] or None)
     return done(last[0], reason=last[1] or None)
