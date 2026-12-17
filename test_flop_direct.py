@@ -42,7 +42,7 @@ def env(monkeypatch, tmp_path):
     for k, v in {"FLOP_DIRECT_ENABLED": "on", "FLOP_DIRECT_MINER": MINER,
                  "FLOP_DIRECT_ENDPOINT": "https://miner.example", "FLOP_DIRECT_MODEL": "qwen/qwen2.5-0.5b-instruct",
                  "FLOP_WALLET_USE_DID": "on", "TESTNET_ENABLED": "true", "FLOP_DIRECT_MAX_PER_RUN": "1",
-                 "FLOP_DIRECT_MAX_TOKENS": "8", "FLOP_DIRECT_PACE": "off",
+                 "FLOP_DIRECT_MAX_TOKENS": "8", "FLOP_DIRECT_PACE": "off", "FLOP_DIRECT_FEE_WATCH_SEC": "0",
                  "TOKEN_LEDGER_FILE": str(tmp_path / "ledger.json")}.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setattr(ac, "STATE_FILE", str(tmp_path / "state.json"))
@@ -1489,8 +1489,12 @@ def test_direct_deadline_defaults_and_clamps(monkeypatch):
     monkeypatch.setattr(ac, "_RUN_STARTED", 1000.0)
     monkeypatch.delenv("FLOP_DIRECT_RUN_BUDGET_SEC", raising=False)
     assert ac.direct_deadline() == 2020.0
+    monkeypatch.setenv("FLOP_DIRECT_RUN_BUDGET_SEC", "2400")
+    assert ac.direct_deadline() == 3400.0
+    monkeypatch.setenv("FLOP_DIRECT_RUN_BUDGET_SEC", "2700")              # phiên 2100 s + biên vừa lượt
+    assert ac.direct_deadline() == 3700.0 and ac.DIRECT_BUDGET_MAX_SEC == 2700.0
     monkeypatch.setenv("FLOP_DIRECT_RUN_BUDGET_SEC", "5000")
-    assert ac.direct_deadline() == 2080.0
+    assert ac.direct_deadline() == 1000.0 + ac.DIRECT_BUDGET_MAX_SEC
     monkeypatch.setattr(ac, "_RUN_STARTED", None)
     assert ac.direct_deadline() == float("inf")
 
@@ -1534,7 +1538,7 @@ def test_agent_filters_expired_offers_and_passes_the_indexer(monkeypatch):
     assert offer_q["minExpiry"] == "5001"
     run = cli.sessions()[0]
     assert Decimal(run["cmd"][run["cmd"].index("--max-flop") + 1]) >= Decimal("0.05")  # không theo offer hết hạn
-    assert run["env"]["FLOP_INDEXER_URL"] == "https://testnet.flopscan.io"
+    assert run["env"]["FLOP_INDEXER_URL"] == "https://mailbox.testnet.flop.network"  # FLOPScan 404 session-offers
 
 
 # --- audit vòng 3: settle cưỡng bức, đối soát khi tắt, đổi mạng -----------------------------------------------------
@@ -4186,3 +4190,212 @@ def test_refund_reserve_multiple_sizes_the_escrow(monkeypatch):
 def test_workflow_passes_the_refund_reserve_variable():
     wf = open(os.path.join(os.path.dirname(__file__), ".github", "workflows", "agent_cron.yml"), encoding="utf-8").read()
     assert "FLOP_DIRECT_REFUND_RESERVE: ${{ vars.FLOP_DIRECT_REFUND_RESERVE }}" in wf
+
+
+# --- canh phí trong lượt (FLOP_DIRECT_FEE_WATCH_SEC) ------------------------------------------------------------------
+
+class _FakeTime:
+    """Đồng hồ giả cho vòng canh phí: sleep() đẩy giờ, không chờ thật."""
+    def __init__(self, t=float(NOW)):
+        self.t, self.slept = t, 0.0
+
+    def clock(self):
+        return self.t
+
+    def sleep(self, dt):
+        self.t += dt
+        self.slept += dt
+
+
+def _watch(monkeypatch, sec="240", fmax="1.3", reserve="1.4"):
+    _fixed_auto(monkeypatch)
+    monkeypatch.setenv("FLOP_DIRECT_FEE_MAX", fmax)
+    monkeypatch.setenv("FLOP_DIRECT_FEE_RESERVE", "0.15")
+    monkeypatch.setenv("FLOP_DIRECT_REFUND_RESERVE", reserve)
+    monkeypatch.setenv("FLOP_DIRECT_FEE_WATCH_SEC", sec)
+    return _FakeTime()
+
+
+def test_fee_watch_setting(monkeypatch):
+    for val, want in (("", 240), ("0", 0), ("90", 90), ("600", 600), ("601", 240), ("-1", 240), ("x", 240)):
+        monkeypatch.setenv("FLOP_DIRECT_FEE_WATCH_SEC", val)
+        assert fd.fee_watch_sec() == want
+
+
+def test_high_fee_run_watches_and_opens_the_moment_the_fee_dips(monkeypatch):
+    ft, logs = _watch(monkeypatch), []
+    # chốt 7.5 (cao), các lần đọc dồn: cao... rồi 1.0 ở lần thứ 30 (~58 s)
+    cli = CLI()
+    r = step({}, cli, fee_fn=_fees(7.5, *([7.5] * 29), 1.0, 9.0), balance_fn=lambda a: 10.41,
+             clock=ft.clock, sleep=ft.sleep, log=logs.append)
+    assert r["outcome"] == "opened" and len(cli.sessions()) == 1
+    # escrow chừa phí theo TRẦN 1.3: 10.41 - 0.15 - 1.3 x (1.25 + 1.4) = 6.815 -> 6.81
+    assert _escrow(cli) == "6.81"
+    assert r["fee_recheck"] == 1.0 and r["fee_watch"]["basis"] == 1.3 and r["fee_watch"]["low"] == 1.0
+    assert 55 <= ft.slept <= 62
+    assert any("canh phí tối đa" in m for m in logs) and any("phí xuống ~1.000" in m for m in logs)
+
+
+def test_watch_ends_without_a_dip_keeps_the_wait_clock_and_reports_the_lowest_fee(monkeypatch):
+    ft = _watch(monkeypatch, sec="60")
+    st, cli = {}, CLI()
+    r = step(st, cli, fee_fn=_fees(7.5, 3.0, 2.2, 5.0), balance_fn=lambda a: 10.41, clock=ft.clock, sleep=ft.sleep)
+    assert r["outcome"] == "fee_wait" and cli.sessions() == []
+    assert "canh phí" in r["reason"] and "~2.200" in r["reason"] and r["fee_watch"]["low"] == 2.2
+    assert 58 <= ft.slept <= 60 and st[fd.KEY]["fee_wait"]["since"] == NOW
+
+
+def test_watch_never_runs_into_the_time_the_session_needs(monkeypatch):
+    ft = _watch(monkeypatch, sec="600")
+    cli = CLI()
+    deadline = NOW + 900
+    r = step({}, cli, fee_fn=lambda: 7.5, balance_fn=lambda a: 10.41, clock=ft.clock, sleep=ft.sleep,
+             deadline=deadline)
+    assert r["outcome"] == "fee_wait" and cli.sessions() == []
+    assert 0 < ft.slept and ft.t <= deadline - fd.config()[0]["timeout"] - 30
+
+
+def test_watch_with_fee_reader_errors_does_not_open_blind(monkeypatch):
+    ft = _watch(monkeypatch, sec="20")
+    cli = CLI()
+    r = step({}, cli, fee_fn=_fees(7.5, RuntimeError("rpc")), balance_fn=lambda a: 10.41,
+             clock=ft.clock, sleep=ft.sleep)
+    assert r["outcome"] == "fee_wait" and cli.sessions() == []
+
+
+def test_watch_off_keeps_the_old_single_read_behaviour(monkeypatch):
+    ft = _watch(monkeypatch, sec="0")
+    cli = CLI()
+    r = step({}, cli, fee_fn=_fees(7.5, 1.0), balance_fn=lambda a: 10.41, clock=ft.clock, sleep=ft.sleep)
+    assert r["outcome"] == "fee_wait" and cli.sessions() == [] and ft.slept == 0 and "fee_watch" not in r
+
+
+def test_low_fee_at_the_gate_still_opens_without_waiting(monkeypatch):
+    ft = _watch(monkeypatch)
+    cli = CLI()
+    r = step({}, cli, fee_fn=lambda: 1.0, balance_fn=lambda a: 10.41, clock=ft.clock, sleep=ft.sleep)
+    assert r["outcome"] == "opened" and ft.slept == 0
+    # escrow theo phí THẬT khi phí đã thấp: 10.41 - 0.15 - 1.0 x 2.65 = 7.61
+    assert _escrow(cli) == "7.61"
+
+
+def test_forced_open_after_the_wait_limit_does_not_watch(monkeypatch):
+    ft = _watch(monkeypatch)
+    st, t = {}, NOW + 12 * 3600
+    monkeypatch.setenv("FLOP_DIRECT_FEE_WAIT_H", "12")
+    step(st, CLI(), fee_fn=lambda: 7.5, balance_fn=lambda a: 30, clock=ft.clock, sleep=ft.sleep)
+    cli, ft2 = CLI(), _FakeTime(float(t))
+    r = step(st, cli, fee_fn=lambda: 2.5, balance_fn=lambda a: 30, now=t, clock=ft2.clock, sleep=ft2.sleep,
+             miner_channels_fn=_paying(t))
+    assert r["outcome"] == "opened" and ft2.slept == 0 and "fee_watch" not in r
+
+
+def test_tiny_wallet_still_waits_even_with_watch(monkeypatch):
+    ft = _watch(monkeypatch)
+    cli = CLI()
+    r = step({}, cli, fee_fn=lambda: 7.5, balance_fn=lambda a: 3.07, clock=ft.clock, sleep=ft.sleep)
+    assert r["outcome"] == "fee_wait" and cli.sessions() == [] and ft.slept == 0
+
+
+def test_workflow_passes_the_fee_watch_variable():
+    wf = open(os.path.join(os.path.dirname(__file__), ".github", "workflows", "agent_cron.yml"), encoding="utf-8").read()
+    assert "FLOP_DIRECT_FEE_WATCH_SEC: ${{ vars.FLOP_DIRECT_FEE_WATCH_SEC }}" in wf
+
+
+# --- sàn escrow theo miner (suy từ kênh PAID) + phí hoàn tính theo hệ số phí ------------------------------------------
+
+def _paid_rows(m, *escrows, t=NOW):
+    return [dict(_row("0x" + f"{i + 1:02x}" * 32, miner=m, opened=t - 600 * (i + 1)), escrow=str(int(Decimal(e) * 10 ** 18)))
+            for i, e in enumerate(escrows)]
+
+
+def test_paid_escrow_floor_needs_enough_paid_channels():
+    rows = _paid_rows(MINER, "4.5", "5", "8.2")
+    assert fd.paid_escrow_floor(rows) == Decimal("4.5")
+    assert fd.paid_escrow_floor(rows[:2]) is None                            # ít kênh PAID: chưa đủ để suy sàn
+    rows.append(dict(rows[0], escrow=str(10 ** 18), paymentStatus="REFUNDED"))
+    assert fd.paid_escrow_floor(rows) == Decimal("4.5")                      # kênh hỏng không hạ sàn
+    assert fd.paid_escrow_floor(None) is None and fd.paid_escrow_floor(["x", {}]) is None
+
+
+def _two_miners(monkeypatch, max_flop="3"):
+    _fixed_auto(monkeypatch, max_flop)
+    monkeypatch.setenv("FLOP_DIRECT_FEE_MAX", "1.3")
+    monkeypatch.delenv("FLOP_DIRECT_MINER", raising=False)
+    monkeypatch.delenv("FLOP_DIRECT_ENDPOINT", raising=False)
+    monkeypatch.setenv("FLOP_DIRECT_MINERS", f"{MINER} https://a.example;{M2} https://b.example")
+
+
+def test_miner_below_its_paid_escrow_floor_is_skipped_for_one_that_accepts(monkeypatch):
+    _two_miners(monkeypatch)
+    rows = {MINER: _paid_rows(MINER, "4.5", "4.5", "6"), M2: _paid_rows(M2, "2.2", "3", "5")}
+    cli, logs = CLI(), []
+    r = step({}, cli, fee_fn=lambda: 0.5, balance_fn=lambda a: 30, miner_channels_fn=lambda m: rows.get(m, []),
+             log=logs.append)
+    assert r["outcome"] == "opened" and len(cli.sessions()) == 1
+    assert M2 in cli.sessions()[0]["cmd"] and MINER not in cli.sessions()[0]["cmd"]
+    assert any("bỏ qua miner này" in m for m in logs)
+
+
+def test_all_miners_above_the_escrow_waits_without_opening(monkeypatch):
+    _two_miners(monkeypatch)
+    rows = {m: _paid_rows(m, "4.5", "5", "6") for m in (MINER, M2)}
+    cli, st = CLI(), {}
+    r = step(st, cli, fee_fn=lambda: 0.5, balance_fn=lambda a: 30, miner_channels_fn=lambda m: rows.get(m, []))
+    assert r["outcome"] == "fee_wait" and "tối thiểu" in r["reason"] and cli.sessions() == []
+    g = st[fd.KEY]
+    assert not any((g["miners"].get(fd._mkey(m)) or {}).get("wait_until") for m in (MINER, M2))   # không phạt miner
+
+
+def test_no_floor_data_still_opens(monkeypatch):
+    _two_miners(monkeypatch, max_flop="1")
+    cli = CLI()
+    r = step({}, cli, fee_fn=lambda: 0.5, balance_fn=lambda a: 30, miner_channels_fn=lambda m: _paid_rows(m, "4.5", "5"))
+    assert r["outcome"] == "opened" and len(cli.sessions()) == 1           # 2 kênh PAID: chưa đủ suy sàn -> mở như cũ
+
+
+def test_escrow_recovery_refund_fee_follows_the_fee_multiplier_not_the_open_fee(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_FEE_PER_MULT", "0.00792")
+    st = _settle_unknown({})
+    st[fd.KEY]["pending"][0]["max_flop"] = "3.3"
+    t1 = NOW + fd.RECOVER_AFTER_SEC + 60
+    logs = []
+    cli = RecoverCLI(recover={CH2: {"state": "open", "action": "timeout", "ok": True, "tx": "0xt1", "refunded": "1"}})
+    r = step(st, cli, explorer={CH2: _locked()}, now=t1, fee_fn=lambda: 1.2, log=logs.append)
+    # phí mở 1.2 / 0.00792 = hệ số ~151.5 -> phí hoàn ~2.27; cần escrow >= 3.41 (x1.5). Cách cũ (1.2 x 1.4 = 1.68 -> 2.52)
+    # sẽ lấy lại kênh 3.3 và mất ~2.27 phí cho 3.3.
+    assert cli.recover_calls == [] and r["recover_held"] == 1
+    assert any("~2.273" in m for m in logs)
+
+
+class _Resp:
+    def __init__(self, code, headers=None):
+        self.status_code, self.headers = code, headers or {}
+
+
+def test_rpc_post_retries_intermittent_429_then_succeeds():
+    # RPC công khai 10/12: 429 chập chờn (429 rồi 3 giây sau 200) -> thử lại thay vì bỏ cả lượt.
+    seq, naps = iter([_Resp(429), _Resp(429, {"Retry-After": "2"}), _Resp(200)]), []
+    r = ac._rpc_post_retry_429("https://rpc", {"m": 1}, 5, sleep=naps.append, post=lambda *a, **k: next(seq))
+    assert r.status_code == 200 and naps == [3, 2.0]
+
+
+def test_rpc_post_gives_up_after_bounded_tries_and_caps_waits():
+    calls, naps = [], []
+
+    def post(*a, **k):
+        calls.append(1)
+        return _Resp(429, {"Retry-After": "3600"})
+    r = ac._rpc_post_retry_429("https://rpc", {}, 5, sleep=naps.append, post=post)
+    assert r.status_code == 429 and len(calls) == ac.RPC_429_TRIES
+    assert naps == [ac.RPC_429_WAIT_MAX] * (ac.RPC_429_TRIES - 1)
+
+
+def test_rpc_post_does_not_retry_other_errors():
+    calls = []
+
+    def post(*a, **k):
+        calls.append(1)
+        return _Resp(503)
+    assert ac._rpc_post_retry_429("https://rpc", {}, 5, sleep=lambda s: 1 / 0, post=post).status_code == 503
+    assert len(calls) == 1

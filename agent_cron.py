@@ -3771,6 +3771,16 @@ def _claim_http_get(url):
         return r.status_code, None
 
 
+def _claim_http_get_receipt(url, receipt):
+    """GET trạng thái làn async của faucet; biên nhận ở header Authorization (không ở URL, không in ra log)."""
+    r = requests.get(url, headers={"User-Agent": UA, "Authorization": f"Bearer {receipt}"}, timeout=15)
+    try:
+        data = r.json() if r.content else None
+    except ValueError:
+        data = None
+    return r.status_code, data, dict(r.headers)
+
+
 def _claim_http_post(url, body):
     r = requests.post(url, json=body, headers={"User-Agent": UA, "Content-Type": "application/json"}, timeout=30)
     try:
@@ -3805,7 +3815,9 @@ def testnet_claim_step(state: dict, private_key, now: float = None) -> str:
             return "no-wallet"
         addr = flop_gateway.wallet_address(wk)
         rec, outcome, alert = fac.run_step(state.get(fac.KEY), wk, addr, time.time() if now is None else now,
-                                           _claim_http_get, _claim_http_post, grants_fn=_claim_wallet_txs)
+                                           _claim_http_get, _claim_http_post, grants_fn=_claim_wallet_txs,
+                                           http_get_receipt=_claim_http_get_receipt,
+                                           window=fac.env_window(), clock=time.time if now is None else None)
         if outcome == "wait":
             return outcome
         print(f"[claim] faucet testnet: {outcome}")
@@ -4794,13 +4806,22 @@ def start_jitter_seconds(raw, rng=None):
     return (rng or random).uniform(0, n)
 
 
+MINER_GATE_COMPLETED = 50    # số kênh hoàn tất / miner mà cổng chất lượng của lõi private xét (đọc thêm trang explorer)
+GATEWAY_PROMPTS_MAX = 600   # đề tối đa dùng (FLOP_GATEWAY_PROMPTS + FLOP_GATEWAY_PROMPTS_2); trước 16/12: 200
+
+
 def _gateway_prompts(now: int, ctx: str = "") -> list:
     """Đề bài cho các lần mua compute qua gateway. KHÔNG có pool mặc định dùng chung: biên
     nhận on-chain mang prompt_hash, nên các fork gửi cùng đề = trùng hash công khai (tín hiệu
     sybil). Nguồn: FLOP_GATEWAY_PROMPTS ('a|b|c') của operator, không có thì phần thân các câu
     FLOP_KIBBLE_REQUEST_QUESTIONS (cũng do operator đặt). Mỗi đề kèm mốc giờ UTC + DID ngắn
     -> mỗi lần gọi một prompt khác nhau."""
-    raw = [p.strip() for p in os.environ.get("FLOP_GATEWAY_PROMPTS", "").split("|") if p.strip()]
+    # FLOP_GATEWAY_PROMPTS_2: bộ đề thêm (chủ ví 16/12: +300 câu) — một Variable GitHub tối đa 48 KB nên tách biến.
+    raw = []
+    for name in ("FLOP_GATEWAY_PROMPTS", "FLOP_GATEWAY_PROMPTS_2"):
+        for p in os.environ.get(name, "").split("|"):
+            if p.strip() and p.strip() not in raw:
+                raw.append(p.strip())
     if not raw:
         raw = [q["body"] for q in KIBBLE_REQ_QUESTIONS if q.get("body")]
     stamp = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(now))
@@ -4808,8 +4829,8 @@ def _gateway_prompts(now: int, ctx: str = "") -> list:
         # Số liệu thị trường LIVE do chính agent dựng (trusted) -> mỗi đề là một câu hỏi khác thật
         # sự, gắn với tình hình lúc đó, thay vì 120 câu cố định lặp lại khi faucet lớn.
         return [f"{p}\n\nLive market context ({stamp}): {ctx}\n"
-                "(Use the figures where relevant; answer concretely.)" for p in raw[:200]]
-    return [f"{p}\n\n(Answer concretely; as of {stamp}.)" for p in raw[:200]]
+                "(Use the figures where relevant; answer concretely.)" for p in raw[:GATEWAY_PROMPTS_MAX]]
+    return [f"{p}\n\n(Answer concretely; as of {stamp}.)" for p in raw[:GATEWAY_PROMPTS_MAX]]
 
 
 def _gateway_http(method, url, headers=None, json=None, timeout=20):
@@ -4878,6 +4899,19 @@ def _explorer_get(url, **kw):
     if isinstance(last, Exception):
         raise last
     return last
+
+
+TESTNET_OFFER_FEED = "https://mailbox.testnet.flop.network"
+
+
+def _offer_feed(net: str, explorer: str) -> str:
+    """Nguồn session-offers (cho CLI qua FLOP_INDEXER_URL và để định cỡ escrow): FLOP_DIRECT_OFFER_INDEXER_URL nếu đặt
+    (https), testnet -> mailbox chính thức (docs "Send a request to a specific miner"; FLOPScan trả 404 cho
+    /api/session-offers từ 05/12 nên --via offer không tìm thấy offer nào), mạng khác -> explorer."""
+    v = os.environ.get("FLOP_DIRECT_OFFER_INDEXER_URL", "").strip().rstrip("/")
+    if v.startswith("https://"):
+        return v
+    return TESTNET_OFFER_FEED if _explorer_net(net) == "testnet" else explorer
 
 
 def _explorer_base(net: str) -> str:
@@ -5878,6 +5912,7 @@ def direct_session_step(state: dict, private_key, now: int) -> str:
         network = direct_network(testnet)
         prompts = _gateway_prompts(now, "")          # mỗi phiên một đề (flop_direct xoay theo prompt_idx)
         explorer = _explorer_base(network)
+        offer_feed = _offer_feed(network, explorer)
         direct_kv_hydrate(state, private_key)
         direct_day_floor_from_chain(state, private_key, now)
 
@@ -5914,7 +5949,7 @@ def direct_session_step(state: dict, private_key, now: int) -> str:
             block = head_block()
             params = {"miner": miner, "limit": "100", **({"model": model_hash} if model_hash else {}),
                       **({"minExpiry": str(block + 1)} if block is not None else {})}
-            r = _explorer_get(f"{explorer}/api/session-offers", params=params, headers={"User-Agent": UA}, timeout=15)
+            r = _explorer_get(f"{offer_feed}/api/session-offers", params=params, headers={"User-Agent": UA}, timeout=15)
             r.raise_for_status()
             d = r.json()
             rows = d.get("data") if isinstance(d, dict) and isinstance(d.get("data"), list) else []
@@ -5940,11 +5975,23 @@ def direct_session_step(state: dict, private_key, now: int) -> str:
         def miner_channels(miner):
             # Kênh gần đây của MỘT miner (mọi agent) — chấm sức khoẻ: miner còn trả tiền cho ai không.
             # 100 kênh: miner đông khách (30/11: m01 ~30 kênh/giờ) thì 50 kênh chỉ phủ ~1.5 giờ cho tỉ lệ PAID.
-            r = _explorer_get(f"{explorer}/api/compute-channels", params={"miner": miner, "limit": "100"},
-                             headers={"User-Agent": UA}, timeout=15)
-            r.raise_for_status()
-            d = r.json()
-            return d.get("data") if isinstance(d, dict) and isinstance(d.get("data"), list) else []
+            # Cổng chất lượng (lõi private, 17/12) cần 50 kênh HOÀN TẤT gần nhất: miner đông khách có thể còn nhiều kênh
+            # đang mở trong 100 kênh mới nhất (explorer trả tối đa 100) -> đọc thêm trang 2 chỉ khi chưa đủ.
+            def page(offset):
+                r = _explorer_get(f"{explorer}/api/compute-channels",
+                                  params={"miner": miner, "limit": "100", "offset": str(offset)},
+                                  headers={"User-Agent": UA}, timeout=15)
+                r.raise_for_status()
+                d = r.json()
+                return d.get("data") if isinstance(d, dict) and isinstance(d.get("data"), list) else []
+            rows = page(0)
+            done = sum(1 for x in rows if isinstance(x, dict) and str(x.get("status") or "").lower() not in ("", "open"))
+            if len(rows) >= 100 and done < MINER_GATE_COMPLETED:
+                try:
+                    rows = rows + page(100)
+                except Exception:
+                    pass                                  # trang 2 lỗi: dùng trang 1 (lõi tự coi là chưa đủ dữ liệu)
+            return rows
 
         def miner_info(miner):
             # Trạng thái miner trên explorer (availability / isActive / blacklisted) — chỉ để xếp miner hỏng rõ ràng xuống cuối.
@@ -6012,22 +6059,27 @@ def direct_session_step(state: dict, private_key, now: int) -> str:
                 return None
 
         def balance(addr):
-            # Số dư khả dụng của ví (FLOP): explorer đúng mạng; explorer lỗi/không biết -> đọc THẲNG chain qua RPC
-            # (System.Account: free - frozen). Cả hai không đọc được -> None (không thu theo số dư). Testnet 30/11:
-            # FLOPScan sập cả ngày -> lượt nào cũng "đọc số dư ví lỗi", mất chốt "ví không đủ tiền thì dừng".
-            try:
-                v = balance_explorer(addr)
-            except Exception:
-                v = None
-            if v is None and rpc_url:
-                v = direct_rpc_free_balance(rpc_call, addr)
+            # Số dư khả dụng của ví (FLOP): đọc THẲNG chain qua RPC HTTPS trước (System.Account: free - frozen) — như
+            # đầu chain và hệ số phí; giao dịch và phiên đi qua websocket (CLI/SDK `--rpc wss://`). Explorer chỉ là dự
+            # phòng khi RPC lỗi (FLOPScan hay 503 "Era-T reader unavailable", số dư có thể chậm hơn chain). Cả hai không
+            # đọc được -> None (không thu theo số dư).
+            v = None
+            if rpc_url:
+                try:
+                    v = direct_rpc_free_balance(rpc_call, addr)
+                except Exception:
+                    v = None
+            if v is None:
+                try:
+                    v = balance_explorer(addr)
+                except Exception:
+                    v = None
             return v
 
         rpc_url = direct_rpc_url(network)
 
         def rpc_call(method, params):
-            r = requests.post(rpc_url, json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
-                              headers={"User-Agent": UA, "Content-Type": "application/json"}, timeout=20)
+            r = _rpc_post_retry_429(rpc_url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, 20)
             r.raise_for_status()
             d = r.json() or {}
             if "result" not in d:
@@ -6042,9 +6094,8 @@ def direct_session_step(state: dict, private_key, now: int) -> str:
             # Nonce TIẾP THEO của ví (system_accountNextIndex: tính cả giao dịch còn trong pool) — để gỡ sớm khoản giữ
             # "không rõ kết quả" khi chain chứng minh không gì được gửi. Không có RPC thì explorer (chỉ khi số đọc sống).
             if rpc_url:
-                r = requests.post(rpc_url, json={"jsonrpc": "2.0", "id": 1, "method": "system_accountNextIndex",
-                                                 "params": [addr]},
-                                  headers={"User-Agent": UA, "Content-Type": "application/json"}, timeout=15)
+                r = _rpc_post_retry_429(rpc_url, {"jsonrpc": "2.0", "id": 1, "method": "system_accountNextIndex",
+                                                  "params": [addr]}, 15)
                 r.raise_for_status()
                 v = (r.json() or {}).get("result")
                 return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
@@ -6067,7 +6118,7 @@ def direct_session_step(state: dict, private_key, now: int) -> str:
             state, agent_key=private_key, now=now, prompts=prompts, network=network,
             fetch_channel=fetch_channel, book_fn=book if testnet else None, offers_fn=offers,
             price_fn=price, miner_cap_fn=miner_cap, balance_fn=balance,
-            indexer_url=explorer, own_channels_fn=own_channels,
+            indexer_url=offer_feed, own_channels_fn=own_channels,
             deny=direct_deny_list(PROACTIVE_DENY_DIDS),
             deadline=direct_deadline(), alert=_telegram_send, checkpoint=checkpoint,
             spend_room=lambda: combined_spend_room(state, now),
@@ -6169,6 +6220,28 @@ def direct_rpc_free_balance(call, addr):
     return _D(max(0, free - frozen)) / _D(10) ** 18
 
 
+# RPC công khai testnet (Cloudflare) 10/12 trả 429 CHẬP CHỜN cho cả IP runner lẫn IP nhà (đo: 429 rồi 3 giây sau 200)
+# -> một 429 làm hỏng cả lượt kiểm RPC (nghỉ chung 4 phút). Thử lại tối đa RPC_429_TRIES lần, chờ Retry-After (kẹp
+# RPC_429_WAIT_MAX) hoặc 3/6/9 giây; tổng chờ tối đa ~30 giây. Lỗi khác trả ngay như cũ.
+RPC_429_TRIES = 4
+RPC_429_WAIT_MAX = 10
+
+
+def _rpc_post_retry_429(url, body, timeout, sleep=time.sleep, post=None):
+    post = post or requests.post
+    r = None
+    for i in range(RPC_429_TRIES):
+        r = post(url, json=body, headers={"User-Agent": UA, "Content-Type": "application/json"}, timeout=timeout)
+        if r.status_code != 429 or i == RPC_429_TRIES - 1:
+            return r
+        try:
+            wait = float(r.headers.get("Retry-After") or 0)
+        except (TypeError, ValueError):
+            wait = 0
+        sleep(min(RPC_429_WAIT_MAX, wait if wait > 0 else 3 * (i + 1)))
+    return r
+
+
 def direct_rpc_not_ready(call) -> str:
     """'' nếu RPC mua trực tiếp đủ mới để SDK ký lệnh chi, ngược lại là lý do (flop_direct.rpc_not_ready_reason)."""
     import flop_direct
@@ -6194,13 +6267,22 @@ def direct_network(testnet: bool) -> str:
     return "testnet" if testnet else "devnet"
 
 
+# Trần ngân sách bước MUA TRỰC TIẾP (giây). Đo 12/12 trên 22 miner tốt: phiên PAID settle trung vị ~20 phút, 95% quá
+# 12 phút; kênh PAID là settle cộng tác (`cooperative`), nên CLI bị giết ở phút 12 làm phần lớn kênh khoẻ bị hoàn cọc
+# (cap>0: ~50% PAID khi chờ 12 phút, ~80% ở agent khác chờ ~33 phút). 13/12: phiên dài thêm 5 phút (FLOP_DIRECT_TIMEOUT_SEC
+# 1800 -> 2100) cần lượt dài thêm chừng ấy -> trần 2700 s; + dựng môi trường/lưu cache vẫn dưới timeout-minutes 55 của
+# job. Đổi lại lượt có phiên kéo dài tới ~45 phút; cancel-in-progress=false nên không lượt nào bị huỷ giữa chừng, chỉ
+# các lượt đang chờ bị gộp.
+DIRECT_BUDGET_MAX_SEC = 2700.0
+
+
 def direct_deadline() -> float:
-    """Hạn của bước MUA TRỰC TIẾP (giây epoch). Phiên phải sống quá maxDuration của kênh (thường 600 s) + biên, nên
-    không vừa ngân sách chung 900 s; sau bước này chỉ còn việc nhẹ (radar, telemetry, sao lưu KV). Mặc định 1020 s,
-    trần 1080 s: job có timeout-minutes 20 và còn các bước dựng môi trường/lưu cache ngoài Python."""
+    """Hạn của bước MUA TRỰC TIẾP (giây epoch). Phiên phải sống tới khi miner settle (thường 15-25 phút), nên không vừa
+    ngân sách chung 900 s; sau bước này chỉ còn việc nhẹ (radar, telemetry, sao lưu KV). Mặc định 1020 s, trần
+    DIRECT_BUDGET_MAX_SEC: job có timeout-minutes 55 và còn các bước dựng môi trường/lưu cache ngoài Python."""
     if _RUN_STARTED is None:
         return float("inf")
-    return _RUN_STARTED + max(60.0, min(1080.0, _env_float("FLOP_DIRECT_RUN_BUDGET_SEC", 1020)))
+    return _RUN_STARTED + max(60.0, min(DIRECT_BUDGET_MAX_SEC, _env_float("FLOP_DIRECT_RUN_BUDGET_SEC", 1020)))
 
 
 def run_deadline() -> float:

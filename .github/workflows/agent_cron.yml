@@ -33,12 +33,37 @@ jobs:
     # ngày testnet 3/11. Không để môi trường chạy tự đổi vào hôm quan trọng nhất; job
     # `lockfiles` trong CI kiểm sẵn trên 26.04 để đổi có chủ đích khi muốn.
     runs-on: ubuntu-24.04
-    # Run thường ~1–2 phút (dài nhất đo được ~7,4 phút, faucet có thể chờ trong run ~10 phút).
-    # Mặc định GitHub là 6 GIỜ: một run treo sẽ giữ hàng đợi `concurrency` và mọi run sau
-    # phải chờ (~72 run lỡ). 20 phút là đủ rộng cho run thật, đủ ngắn để không mất nửa ngày.
-    timeout-minutes: 20
+    # Run thường ~1–2 phút; lượt có phiên MUA TRỰC TIẾP chờ miner settle tới FLOP_DIRECT_RUN_BUDGET_SEC
+    # (trần 2700 s = 45 phút, xem DIRECT_BUDGET_MAX_SEC trong agent_cron.py). Mặc định GitHub là 6 GIỜ: một
+    # run treo sẽ giữ hàng đợi `concurrency`. 55 phút đủ cho 45 phút + dựng môi trường/lưu cache.
+    timeout-minutes: 55
+    env:
+      # Có deploy key của lõi private không (fork không có secret này -> false). Secret không dùng trực tiếp trong `if:`.
+      HAS_CORE: ${{ secrets.CORE_DEPLOY_KEY != '' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5 (pinned to full SHA — chống tag bị repoint)
+
+      # Lõi chiến lược PRIVATE (thanhphuc85/technocore-core): bản mới nhất được chép đè lên bản công khai (đóng băng từ
+      # #368) ngay trước khi chạy. Deploy key CHỈ ĐỌC, chỉ repo đó. Fork không có secret -> chạy bản công khai. Có secret
+      # mà tải hỏng -> run FAIL (cảnh báo Telegram), không âm thầm chạy bản cũ. Job không push gì nên bản private không
+      # bao giờ bị commit ngược vào repo công khai.
+      - name: Load private core
+        if: env.HAS_CORE == 'true'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5 (pinned)
+        with:
+          repository: thanhphuc85/technocore-core
+          ssh-key: ${{ secrets.CORE_DEPLOY_KEY }}
+          path: .core
+          persist-credentials: false
+
+      - name: Overlay private core
+        if: env.HAS_CORE == 'true'
+        run: |
+          n=$(find .core -maxdepth 1 -name '*.py' ! -name 'test_*' | wc -l)
+          if [ "$n" -eq 0 ]; then echo "::error title=Loi private::khong co file .py nao trong technocore-core"; exit 1; fi
+          find .core -maxdepth 1 -name '*.py' ! -name 'test_*' -exec cp {} . \;
+          echo "core=private@$(git -C .core rev-parse --short HEAD) files=$n"
+          rm -rf .core
 
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6 (pinned)
@@ -310,6 +335,7 @@ jobs:
           FLOP_GATEWAY_URL: ${{ vars.FLOP_GATEWAY_URL }}
           FLOP_GATEWAY_NETWORK: ${{ vars.FLOP_GATEWAY_NETWORK }}
           FLOP_GATEWAY_PROMPTS: ${{ vars.FLOP_GATEWAY_PROMPTS }}
+          FLOP_GATEWAY_PROMPTS_2: ${{ vars.FLOP_GATEWAY_PROMPTS_2 }}
           FLOP_GATEWAY_PURPOSE: ${{ vars.FLOP_GATEWAY_PURPOSE }}
           FLOP_GATEWAY_MAX_CALLS_PER_RUN: ${{ vars.FLOP_GATEWAY_MAX_CALLS_PER_RUN }}
           FLOP_GATEWAY_BRIEF: ${{ vars.FLOP_GATEWAY_BRIEF }}
@@ -322,7 +348,7 @@ jobs:
           FLOP_GATEWAY_TOPUP_MIN: ${{ vars.FLOP_GATEWAY_TOPUP_MIN }}
           # % lượt nghỉ ngẫu nhiên (mặc định 10); nhiễu phần đến hạn dùng chung FLOP_PACE_JITTER_PCT.
           FLOP_GATEWAY_SKIP_PCT: ${{ vars.FLOP_GATEWAY_SKIP_PCT }}
-          # Ngân sách thời gian mỗi lượt (giây, mặc định 900) — dưới timeout-minutes 20 của job.
+          # Ngân sách thời gian mỗi lượt cho việc thường (giây, mặc định 900); bước mua trực tiếp có ngân sách riêng.
           FLOP_RUN_BUDGET_SEC: ${{ vars.FLOP_RUN_BUDGET_SEC }}
           # Giá CỐ ĐỊNH mỗi lần gọi (FLOP) nếu FLOP công bố ngoài catalog; rỗng = đọc catalog.
           FLOP_GATEWAY_FIXED_PRICE: ${{ vars.FLOP_GATEWAY_FIXED_PRICE }}
@@ -383,6 +409,16 @@ jobs:
           FLOP_DIRECT_MINERS: ${{ vars.FLOP_DIRECT_MINERS }}
           # Phiên tối đa mỗi lượt (mặc định 4; còn bị ngân sách thời gian của lượt chặn).
           FLOP_DIRECT_MAX_PER_RUN: ${{ vars.FLOP_DIRECT_MAX_PER_RUN }}
+          FLOP_DIRECT_PARALLEL: ${{ vars.FLOP_DIRECT_PARALLEL }}
+          # Chia số dư đầu lượt thành N phần, mỗi phiên cọc tối đa 1/N (core private; mặc định 1 = dồn hết).
+          FLOP_DIRECT_SPLIT: ${{ vars.FLOP_DIRECT_SPLIT }}
+          FLOP_DIRECT_MIN_SESSION_FLOP: ${{ vars.FLOP_DIRECT_MIN_SESSION_FLOP }}
+          FLOP_DIRECT_TOKENS_PROBE_MAX: ${{ vars.FLOP_DIRECT_TOKENS_PROBE_MAX }}
+          FLOP_DIRECT_TOKENS_MAX: ${{ vars.FLOP_DIRECT_TOKENS_MAX }}
+          # Tự tìm miner còn chỗ từ thư mục công khai (core): on/off, số miner thêm mỗi lượt (mặc định 15), URL thư mục.
+          FLOP_DIRECT_DISCOVER: ${{ vars.FLOP_DIRECT_DISCOVER }}
+          FLOP_DIRECT_DISCOVER_MAX: ${{ vars.FLOP_DIRECT_DISCOVER_MAX }}
+          FLOP_DIRECT_DISCOVER_URL: ${{ vars.FLOP_DIRECT_DISCOVER_URL }}
           # Kênh CLI báo đã settle mà explorer chưa ghi nhận: quá ngần này thì ngừng mở thêm (mặc định 20).
           FLOP_DIRECT_MAX_PENDING: ${{ vars.FLOP_DIRECT_MAX_PENDING }}
           FLOP_DIRECT_MODEL: ${{ vars.FLOP_DIRECT_MODEL }}
@@ -405,6 +441,12 @@ jobs:
           # Miner có offer cho nhiều model: chỉ định hash model (0x…64). Không đoán model theo tên.
           FLOP_DIRECT_MODEL_HASH: ${{ vars.FLOP_DIRECT_MODEL_HASH }}
           FLOP_DIRECT_MAX_TOKENS: ${{ vars.FLOP_DIRECT_MAX_TOKENS }}
+          # Định cỡ phiên theo voucher (lõi private): giá cố định FLOP mỗi G_n, trần token, thu escrow (mặc định on).
+          FLOP_DIRECT_VOUCHER_PRICE: ${{ vars.FLOP_DIRECT_VOUCHER_PRICE }}
+          FLOP_DIRECT_MAX_TOKENS_CEIL: ${{ vars.FLOP_DIRECT_MAX_TOKENS_CEIL }}
+          FLOP_DIRECT_VOUCHER_FIT: ${{ vars.FLOP_DIRECT_VOUCHER_FIT }}
+          FLOP_DIRECT_CONTEXT_BYTES: ${{ vars.FLOP_DIRECT_CONTEXT_BYTES }}
+          FLOP_DIRECT_BREAKER_RESET: ${{ vars.FLOP_DIRECT_BREAKER_RESET }}
           FLOP_DIRECT_MAX_PER_DAY: ${{ vars.FLOP_DIRECT_MAX_PER_DAY }}
           # Trải đều trần ngày (mặc định bật): đến giờ h UTC chỉ cam kết tới trần × (h+1)/WINDOW_H (mặc định 20),
           # lệch ±JITTER_PCT (mặc định 20). Cộng dồn: lượt lỗi thì lượt sau đuổi kịp. PACE=off -> chi dồn như cũ.
@@ -414,11 +456,17 @@ jobs:
           # Phí mạng theo độ tắc: phí mở kênh ước tính > FEE_MAX (mặc định 0.3 FLOP; 0 = không chờ) thì chờ lượt sau,
           # tối đa FEE_WAIT_H giờ (mặc định 16) kể từ lúc ví có tiền; FEE_PER_MULT = FLOP phí mỗi đơn vị hệ số (0.011).
           FLOP_DIRECT_FEE_MAX: ${{ vars.FLOP_DIRECT_FEE_MAX }}
+          FLOP_DIRECT_MAX_FEE_MULT: ${{ vars.FLOP_DIRECT_MAX_FEE_MULT }}
           FLOP_DIRECT_FEE_WAIT_H: ${{ vars.FLOP_DIRECT_FEE_WAIT_H }}
           FLOP_DIRECT_FEE_PER_MULT: ${{ vars.FLOP_DIRECT_FEE_PER_MULT }}
           # Chừa phí HOÀN escrow khi kênh hỏng, bội số phí mở: trống/on = 2.1 (mặc định), off = không chừa (escrow lớn
           # hơn, nhưng kênh hỏng có thể không còn tiền trả phí hoàn -> faucet không cấp lại), hoặc một số (vd 1.4).
           FLOP_DIRECT_REFUND_RESERVE: ${{ vars.FLOP_DIRECT_REFUND_RESERVE }}
+          # Canh phí trong lượt: phí cao lúc đầu lượt thì đọc phí mỗi 2 giây tối đa chừng này giây (mặc định 240, trần 600;
+          # 0 = tắt), chạm FEE_MAX là mở ngay — phí thấp chỉ kéo dài 10-20 giây.
+          FLOP_DIRECT_FEE_WATCH_SEC: ${{ vars.FLOP_DIRECT_FEE_WATCH_SEC }}
+          # Nguồn offer ký của miner (https): trống = mailbox chính thức của testnet.
+          FLOP_DIRECT_OFFER_INDEXER_URL: ${{ vars.FLOP_DIRECT_OFFER_INDEXER_URL }}
           # Cầu dao toàn ví: N phiên liền thất bại trên >= 2 miner -> ngừng mở kênh (mặc định 4; 0 = tắt).
           FLOP_DIRECT_FAIL_BREAKER: ${{ vars.FLOP_DIRECT_FAIL_BREAKER }}
           # Hạn riêng của bước mua trực tiếp (giây từ đầu lượt, mặc định 1020, trần 1080): phiên phải sống quá
@@ -435,6 +483,15 @@ jobs:
           FLOP_DIRECT_MAX_DURATION_SEC: ${{ vars.FLOP_DIRECT_MAX_DURATION_SEC }}
           # RPC đọc nonce ví (gỡ sớm khoản giữ "không rõ kết quả"); trống = testnet.flop.network trên testnet.
           FLOP_DIRECT_RPC_URL: ${{ vars.FLOP_DIRECT_RPC_URL }}
+          FLOP_DIRECT_RECOVER_FORCE: ${{ vars.FLOP_DIRECT_RECOVER_FORCE }}
+          FLOP_DIRECT_PREFER_MINERS: ${{ vars.FLOP_DIRECT_PREFER_MINERS }}
+          FLOP_DIRECT_SLOTS_MIN_FREE: ${{ vars.FLOP_DIRECT_SLOTS_MIN_FREE }}
+          FLOP_DIRECT_CAPFULL_PAUSE_SEC: ${{ vars.FLOP_DIRECT_CAPFULL_PAUSE_SEC }}
+          FLOP_DIRECT_GATE: ${{ vars.FLOP_DIRECT_GATE }}
+          FLOP_DIRECT_GATE_N: ${{ vars.FLOP_DIRECT_GATE_N }}
+          FLOP_DIRECT_GATE_MIN_PAID: ${{ vars.FLOP_DIRECT_GATE_MIN_PAID }}
+          FLOP_DIRECT_GATE_LAST_N: ${{ vars.FLOP_DIRECT_GATE_LAST_N }}
+          FLOP_DIRECT_GATE_PAID_WITHIN_SEC: ${{ vars.FLOP_DIRECT_GATE_PAID_WITHIN_SEC }}
           # Giới hạn chờ kết nối RPC của CLI (ms, `--rpc-timeout`); trống = 60000. CLI mặc định 10000 hụt khi testnet đông.
           FLOP_DIRECT_RPC_TIMEOUT_MS: ${{ vars.FLOP_DIRECT_RPC_TIMEOUT_MS }}
           # Chấm sức khoẻ miner qua explorer (mặc định bật; "off" = xoay vòng mù như cũ).
@@ -479,6 +536,9 @@ jobs:
           FLOP_FAUCET_AGENT_CLAIM: ${{ vars.FLOP_FAUCET_AGENT_CLAIM }}
           FLOP_FAUCET_TESTNET_URL: ${{ vars.FLOP_FAUCET_TESTNET_URL }}
           FLOP_FAUCET_TESTNET_GENESIS: ${{ vars.FLOP_FAUCET_TESTNET_GENESIS }}
+          # Faucet bận: số lần gửi trong một lượt (trống = 1; 15 = giống máy nhà: 15 x 20s rồi nghỉ ~20 phút).
+          FLOP_FAUCET_BUSY_TRIES: ${{ vars.FLOP_FAUCET_BUSY_TRIES }}
+          FLOP_FAUCET_CLAIM_WINDOW: ${{ vars.FLOP_FAUCET_CLAIM_WINDOW }}
           # Nội dung AI tuỳ chọn (mặc định TẮT). Trước đây code đọc các biến này nhưng workflow
           # KHÔNG map -> đặt Repo Variable không có tác dụng gì.
           FLOP_DIGEST_ENABLED: ${{ vars.FLOP_DIGEST_ENABLED }}
