@@ -2297,6 +2297,38 @@ def test_cli_command_never_uses_an_unpinned_image(monkeypatch):
     assert cmd[-1] == fd.DEFAULT_IMAGE                                          # chốt thứ hai, ngoài config()
 
 
+def test_cli_fee_ceiling_off_by_default_and_on_bad_values(monkeypatch):
+    for raw in ("", "50", "101", "0", "abc", "80.5", "-90"):
+        monkeypatch.setenv("FLOP_DIRECT_CLI_FEE_CEILING", raw)
+        assert fd.cli_fee_ceiling() == 0
+        cmd, _ = fd.cli_command("/tmp/w", [])
+        assert "--entrypoint" not in cmd and cmd[-1] == fd.DEFAULT_IMAGE
+
+
+def test_cli_fee_ceiling_patches_the_sdk_guard_then_runs_the_cli(monkeypatch, tmp_path):
+    import shutil
+    import subprocess
+    monkeypatch.setenv("FLOP_DIRECT_CLI_FEE_CEILING", "100")
+    cmd, ks = fd.cli_command("/tmp/w", ["X"], name="n1")
+    assert ks == "/work/keystore.json"
+    i = cmd.index("--entrypoint")
+    assert cmd[i + 1:i + 4] == ["sh", fd.DEFAULT_IMAGE, "-c"] and cmd[-1] == "flop"
+    assert cmd[cmd.index("--name") + 1] == "n1" and cmd[cmd.index("-e") + 1] == "X"
+    sh = shutil.which("sh")
+    if not sh:
+        return
+    guard = tmp_path / fd.CLI_FEE_GUARD_JS
+    guard.parent.mkdir(parents=True)
+    guard.write_text("export const DEFAULT_SDK_MAX_FEE_MULTIPLIER_RAW = 50n * FEE_MULTIPLIER_SCALE;\n")
+    script = cmd[i + 4].replace("exec node", "exec echo")
+    r = subprocess.run([sh, "-c", script, "flop", "session", "run"], cwd=tmp_path, capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.split() == ["dist/cli.js", "session", "run"]
+    assert "= 100n * FEE_MULTIPLIER_SCALE;" in guard.read_text() and not r.stderr
+    guard.unlink()                                            # image đổi bố cục: vẫn chạy CLI, báo stderr
+    r = subprocess.run([sh, "-c", script, "flop", "session", "run"], cwd=tmp_path, capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.split() == ["dist/cli.js", "session", "run"] and "fee-ceiling" in r.stderr
+
+
 def test_container_uses_the_bridge_network_by_default(monkeypatch):
     cmd, _ = fd.cli_command("/tmp/w", [])
     assert cmd[cmd.index("--network") + 1] == "bridge"

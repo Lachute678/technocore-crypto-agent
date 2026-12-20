@@ -780,6 +780,22 @@ def docker_network() -> str:
     return v if v in DOCKER_NETWORKS else "bridge"
 
 
+# TRẦN HỆ SỐ PHÍ CỦA CLI: SDK (compute-channel/fee-guard.js) từ chối mở phiên khi NextFeeMultiplier > 50x trên runtime
+# >= 1014049 (runtime chặn hệ số ở 100x), không có cờ CLI để đổi. 20/12 hệ số nằm ở trần 100x gần cả ngày -> agent không
+# chi được, faucet (nạp lại = 2 lần chi, không chờ) không cấp. FLOP_DIRECT_CLI_FEE_CEILING = số nguyên 51..100 nâng trần
+# đó trong container; trống/khác = giữ 50x. Phí mở kênh ở 100x ~1.16 FLOP.
+CLI_FEE_GUARD_JS = "node_modules/@flop-labs/sdk/dist/compute-channel/fee-guard.js"
+CLI_FEE_CEILING_MAX = 100
+
+
+def cli_fee_ceiling() -> int:
+    raw = _env("FLOP_DIRECT_CLI_FEE_CEILING")
+    if not raw.isdigit():
+        return 0
+    v = int(raw)
+    return v if 50 < v <= CLI_FEE_CEILING_MAX else 0
+
+
 def cli_command(workdir: str, env_names, name: str = None) -> tuple:
     """(lệnh gốc, đường dẫn keystore mà CLI thấy). Mặc định image Docker ghim digest; FLOP_DIRECT_CLI =
     lệnh cục bộ (vd `node /path/cli.js`) cho môi trường không có Docker. Biến môi trường chỉ truyền TÊN
@@ -796,6 +812,17 @@ def cli_command(workdir: str, env_names, name: str = None) -> tuple:
         cmd += ["--name", name]               # để giết ĐÚNG container khi hết giờ (giết `docker` không dừng nó)
     for n in env_names:
         cmd += ["-e", n]
+    ceiling = cli_fee_ceiling()
+    if ceiling:
+        # Nâng trần hệ số phí của SDK trong container (chỉ bản sao tạm của container, --rm) rồi chạy CLI như entrypoint
+        # gốc (`node dist/cli.js`, cwd /app). Không khớp được dòng hằng số (image đổi bố cục) -> chạy CLI với trần mặc
+        # định 50x và báo ra stderr, không bao giờ chặn lượt.
+        pat = f"= {ceiling}n \\* FEE_MULTIPLIER_SCALE;"
+        script = (f'sed -i "s/= 50n \\* FEE_MULTIPLIER_SCALE;/= {ceiling}n * FEE_MULTIPLIER_SCALE;/" {CLI_FEE_GUARD_JS}'
+                  f' 2>/dev/null; grep -q "{pat}" {CLI_FEE_GUARD_JS} 2>/dev/null'
+                  f' || echo "[fee-ceiling] không vá được trần phí, CLI giữ mặc định 50x" >&2;'
+                  ' exec node dist/cli.js "$@"')
+        return cmd + ["--entrypoint", "sh", image, "-c", script, "flop"], "/work/keystore.json"
     return cmd + [image], "/work/keystore.json"
 
 
