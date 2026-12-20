@@ -3463,6 +3463,18 @@ def test_orphan_found_and_refunded_releases_the_miner_hold_of_that_session():
     assert "unknown_until" not in mst(st) and r["outcome"] == "opened"           # miner dùng lại ngay trong lượt đó
 
 
+def test_setting_the_cli_fee_ceiling_clears_the_breaker_and_its_failure_run(monkeypatch):
+    # 20/12: 8 phiên liền bị CLI từ chối ("fee multiplier 100x exceeds ceiling 50x") -> cầu dao 24h. Nâng trần là client
+    # mới: gỡ nghỉ VÀ chuỗi lỗi (giữ chuỗi thì 1 lỗi sau đó ngắt lại 24h).
+    st = {fd.KEY: {"image": fd.DEFAULT_IMAGE, "wait_until": NOW + 86400, "wait_why": "fail breaker",
+                   "fail_run": {"n": 8, "tripped_n": 8, "trips": 3, "miners": ["a", "b", "c", "d"], "since": NOW - 9}}}
+    assert step(st, CLI(), now=NOW + 60)["outcome"] == "backoff"
+    monkeypatch.setenv("FLOP_DIRECT_CLI_FEE_CEILING", "100")
+    r = step(st, CLI(), now=NOW + 120)
+    assert r["outcome"] == "opened" and "fail_run" not in st[fd.KEY]
+    assert st[fd.KEY]["image"] == fd.DEFAULT_IMAGE + "#fee100x"
+
+
 def test_a_new_cli_image_clears_every_miner_failure_once():
     # 30/11: 5 miner nghỉ tới 4h vì client cũ ("session failed"), không phải vì miner.
     st = {fd.KEY: {"image": "ghcr.io/x/cli:old@sha256:" + "0" * 64, "wait_until": NOW + 3000, "wait_why": "CLI too old",

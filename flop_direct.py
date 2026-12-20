@@ -1766,9 +1766,13 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     # Image CLI ĐỔI: lỗi phiên trước đó có thể do client cũ (30/11: v0.1.538 không nhận runtime 1014042, agent ghi
     # "session failed" cho từng miner và cho nghỉ tới 4 giờ, lý do lưu không phải RUNTIME_INCOMPATIBLE) -> xoá chuỗi lỗi /
     # nghỉ của MỌI miner một lần, thử lại bằng client mới. Khoản giữ "không rõ kết quả" (escrow có thể đang khoá) giữ nguyên.
+    # Trần phí CLI (FLOP_DIRECT_CLI_FEE_CEILING) cũng là "client mới": lỗi "fee multiplier exceeds ceiling" dưới trần cũ
+    # không còn ý nghĩa -> xoá như đổi image, kể cả chuỗi lỗi liền của cầu dao (không thì 1 lỗi sau đó ngắt lại 24h).
     image_now = _env("FLOP_DIRECT_IMAGE") or DEFAULT_IMAGE
-    if g.get("image") != image_now:
+    client_now = image_now + (f"#fee{cli_fee_ceiling()}x" if cli_fee_ceiling() else "")
+    if g.get("image") != client_now:
         cleared = 0
+        g.pop("fail_run", None)
         for st_m in ms.values():
             if st_m.get("fail_streak") or st_m.get("wait_until"):
                 cleared += 1
@@ -1776,7 +1780,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 st_m.pop(f, None)
         g.pop("wait_until", None)
         g.pop("wait_why", None)
-        g["image"] = image_now
+        g["image"] = client_now
         if cleared:
             log(f"[direct] image CLI mới ({image_now.split('@')[0].rsplit(':', 1)[-1]}) — xoá lịch sử lỗi của {cleared} "
                 "miner, thử lại bằng client mới")
