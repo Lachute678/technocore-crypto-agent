@@ -4611,7 +4611,7 @@ def test_turns_patch_inserts_one_call_or_leaves_the_file_alone(tmp_path):
     fd.write_turns(str(tmp_path), ["p2"], 1700)
     f = tmp_path / "direct-session.js"
     src = 'a\n        let settlement;\n        stage = "settlement";\nb\n'
-    f.write_text(src, encoding="utf-8", newline="\n")
+    f.write_bytes(src.encode())
     run = lambda: subprocess.run([_NODE, str(tmp_path / "turns.mjs"), "patch", str(f)], capture_output=True).returncode
     assert run() == 0
     out = f.read_text(encoding="utf-8")
