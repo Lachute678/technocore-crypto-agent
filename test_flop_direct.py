@@ -4590,7 +4590,7 @@ def _run_js(tmp_path, body, **cfg):
 const sent = []; let gn = 1000n, clock = 100, opt = %s;
 const c = { channelId: 1, pricePerGn: 1n, maxFlop: 10n ** 9n, limit: opt.limit ?? 64, receipt: { gN: 1000n }, request: { model: "m", max_tokens: 5 },
   forceSettlePayable: (b, n, g, p) => b * BigInt(n) + g * p,
-  rt: { basePerTurn: 1n, snapshot: async () => ({ block: 1000n, channel: { state: opt.state ?? "Open", openedAt: 900n, maxDuration: 1800n,
+  rt: { basePerTurn: 1n, snapshot: async () => ({ block: 1000n, channel: { state: opt.state ?? "Open", openedAt: 900n, maxDuration: opt.left ? BigInt(opt.left + 100) : 1800n,
     snapshotCap: BigInt(opt.cap ?? 1000), currentCap: 5000n } }) },
   session: { aggregateGn: () => gn, chatTurn: async (r, pre) => { if (sent.length === opt.failAt) throw new Error("boom");
     await pre({ gN: 1000n }); sent.push(r.messages[0].content + r.max_tokens); gn += 1000n; clock += opt.sec ?? 10; return { gN: 1000n }; } } };
@@ -4610,8 +4610,10 @@ console.log(JSON.stringify({ done, sent }));
     ({"sec": 400}, 3, "time"),                                          # hết giờ phục vụ (1280 s)
     ({"cap": 4}, 3, "capacity"),                                        # công suất x thời gian còn lại
     ({"failAt": 2}, 3, "stopped: boom"),                                # lượt hỏng: giữ phần đã kiểm chứng
-    ({"maxFlop": 3500}, 3, "turn tariff exceeds escrow"),
+    ({"maxFlop": 3500}, 3, "escrow"),
     ({"state": "Closed"}, 1, "channel not open"),
+    ({"maxFlop": 4500}, 4, "escrow"),                                   # lượt kế vượt biểu phí: dừng TRƯỚC khi miner làm
+    ({"left": 250, "sec": 30}, 2, "window"),                            # hết giờ của kênh: chừa chỗ cho đóng kênh
 ])
 def test_extra_turns_stop_conditions(tmp_path, cfg, done, why):
     out, err = _run_js(tmp_path, "", **cfg)
@@ -4706,7 +4708,7 @@ def test_session_pays_the_best_rung_and_passes_it_to_the_container(monkeypatch):
 
 def test_poor_rungs_wait_without_penalising_the_miner(monkeypatch):
     _rung_env(monkeypatch)
-    monkeypatch.setenv("FLOP_DIRECT_MIN_VOUCHER_PER_FLOP", "0.02")
+    monkeypatch.setenv("FLOP_DIRECT_MIN_VOUCHER_PER_FLOP", "0.012")   # đã nhân tỉ lệ trả kênh (chưa rõ = 0.5)
     cli, st = CLI(), {}
     r = step(st, cli, offers=[_rung(4.9, 2), _rung(12, 9)])
     assert r["outcome"] == "no_offer" and "chờ giá tốt hơn" in r["reason"] and cli.sessions() == []
@@ -4732,3 +4734,40 @@ console.log(JSON.stringify((await steady(rt).offers()).map((x) => [Number(x.offe
     r = subprocess.run([_NODE, str(tmp_path / "o.mjs")], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout) == [[1024, 1800], [64, 1200]]
+
+
+def test_small_offers_are_escrowed_for_the_work_they_will_carry():
+    kw = dict(escrow_max=fd.Decimal(3), fee=1.15, turns=40, turn_tokens=24_800, timeout=2360)
+    fast, slow = [fd.best_rung([_rung(0.5, 1024, 1200)], MINER, MH, cap=c, **kw) for c in (34_000, 8_000)]
+    assert float(slow["escrow"]) == 0.5 and slow["voucher"] < 0.2                # việc ít: trả đúng giá offer
+    assert float(fast["escrow"]) * 0.85 >= fast["voucher"] > 0.4                 # việc nhiều: cọc đủ để không bị chặn
+    assert fast["min_escrow"] == fd.Decimal("0.5") and fast["rate"] > slow["rate"]
+    floored = fd.best_rung([_rung(0.5, 1024, 1200)], MINER, MH, cap=8_000, floor=fd.Decimal("1.3"), **kw)
+    assert float(floored["escrow"]) == 1.3
+    half = fd.best_rung([_rung(0.5, 1024, 1200)], MINER, MH, cap=8_000, chance=0.5, **kw)
+    assert abs(half["rate"] / slow["rate"] - 0.5) < 1e-9
+
+
+def test_the_floor_is_paid_but_the_container_matches_the_offer(monkeypatch):
+    _rung_env(monkeypatch)
+    monkeypatch.setenv("FLOP_DIRECT_MIN_ESCROW", "1.3")
+    got = {}
+
+    class C(CLI):
+        def __call__(self, cmd, env, timeout):
+            r = super().__call__(cmd, env, timeout)
+            if "run" in cmd and "session" in cmd:
+                got.update(json.load(open(_turns_file(self.calls[-1]), encoding="utf-8")))
+            return r
+
+    cli = C()
+    step({}, cli, offers=[_rung(0.5, 1024, 1200)], miner_cap_fn=lambda m: 9000.0)
+    cmd = cli.sessions()[0]["cmd"]
+    assert cmd[cmd.index("--max-flop") + 1] == "1.3" and got["pick"]["minEscrow"] == str(5 * 10 ** 17)
+
+
+@pytest.mark.parametrize("raw", ["-1", "x", "nan", "999"])
+def test_bad_min_escrow_is_a_config_error(monkeypatch, raw):
+    monkeypatch.setenv("FLOP_DIRECT_MIN_ESCROW", raw)
+    cfg, errs = fd.config()
+    assert cfg["min_escrow"] == 0 and any("FLOP_DIRECT_MIN_ESCROW" in e for e in errs)

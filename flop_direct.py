@@ -34,7 +34,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from decimal import ROUND_DOWN, Decimal, InvalidOperation
+from decimal import ROUND_DOWN, ROUND_UP, Decimal, InvalidOperation
 
 import flop_gateway as fg
 
@@ -469,6 +469,13 @@ def config() -> tuple:
         errs.append(f"FLOP_DIRECT_TURNS phải là số nguyên 1..{TURNS_MAX} (1 = một lượt)")
         turns = 1
     try:
+        escrow_floor_cfg = Decimal(_env("FLOP_DIRECT_MIN_ESCROW") or "0")
+        if not escrow_floor_cfg.is_finite() or not 0 <= escrow_floor_cfg <= HARD_MAX_FLOP:
+            raise InvalidOperation
+    except (InvalidOperation, ValueError):
+        errs.append(f"FLOP_DIRECT_MIN_ESCROW phải là số 0..{HARD_MAX_FLOP} (FLOP)")
+        escrow_floor_cfg = Decimal(0)
+    try:
         min_rate = float(_env("FLOP_DIRECT_MIN_VOUCHER_PER_FLOP") or 0)
         if not 0 <= min_rate < 1:
             raise ValueError
@@ -506,6 +513,7 @@ def config() -> tuple:
            "max_flop": format(max_flop, "f") if max_flop is not None else None,
            "escrow_cap": escrow_cap,
            "max_tokens": max_tokens, "context_bytes": context_bytes, "turns": turns, "min_rate": min_rate,
+           "min_escrow": escrow_floor_cfg,
            "via": via, "max_duration": max_duration,
            "per_run": max(1, int(_num("FLOP_DIRECT_MAX_PER_RUN", DEFAULT_MAX_PER_RUN))),
            "max_pending": max(1, int(_num("FLOP_DIRECT_MAX_PENDING", DEFAULT_MAX_PENDING))),
@@ -606,6 +614,9 @@ def pick_offer(rows, miner: str, model_hash):
 VOUCHER_PER_GN = 2e-8
 TURN_BYTES_PER_TOKEN = 3.7           # đo 23/12: đề 85 KB = ~22.9k token
 RUNG_DEFAULT_CAP = 18000.0           # GFLOP/s, khi chưa biết công suất miner
+RUNG_CAP_USE = 0.8                   # phần công suất kênh nhiều lượt thật sự dùng được (đo 23/12: ~0.8)
+WINDOW_MARGIN_BLOCKS = 240           # settle phải vào chain trước maxDuration; miner đóng kênh mất tới ~4.5 phút
+SETTLED_SHARE = Decimal("0.85")      # miner nhận 85% escrow: phần "chi đã settle" chắc chắn chặn trên voucher
 
 
 def turn_gn(tokens: float) -> float:
@@ -614,8 +625,10 @@ def turn_gn(tokens: float) -> float:
 
 
 def best_rung(rows, miner: str, model_hash, *, escrow_max, fee, turns: int, turn_tokens: float, cap, timeout: float,
-              max_duration=None):
-    """Offer spot của `miner` cho nhiều voucher nhất mỗi FLOP -> {escrow Decimal, turns, duration, voucher, rate} | None.
+              max_duration=None, floor=Decimal(0), chance: float = 1.0):
+    """Offer spot của `miner` cho nhiều voucher nhất mỗi FLOP -> {escrow, min_escrow Decimal, turns, duration, voucher, rate} | None.
+    Voucher = min(chi đã settle, 2e-8 x G_n) và biểu phí của chuỗi (2e-8 FLOP/G_n) không được vượt escrow: offer 0.5 FLOP vẫn
+    cọc đủ cho phần việc dự kiến, và ít nhất `floor` (faucet nạp lại 2 x escrow đã chi). `chance`: tỉ lệ miner trả kênh.
     `escrow_max`: mức cọc trả được. `timeout`: giây CLI được chạy (phần chờ công suất tính theo block 2 giây).
     `max_duration`: bỏ offer dài hơn chừng này (lượt không đủ giờ chờ hết hạn kênh)."""
     best = None
@@ -630,13 +643,19 @@ def best_rung(rows, miner: str, model_hash, *, escrow_max, fee, turns: int, turn
             n, dur = int(str(o.get("maxTurns"))), int(str(o.get("maxDuration")))
         except (TypeError, ValueError):
             continue
-        if esc is None or esc <= 0 or esc > escrow_max or n < 1 or dur <= 150 or (max_duration and dur > max_duration):
+        if (esc is None or max(esc, floor) > escrow_max or n < 1 or dur <= WINDOW_MARGIN_BLOCKS
+                or (max_duration and dur > max_duration)):
             continue
-        blocks = max(0.0, min(dur - 150, (max(timeout, dur + MAXDUR_MARGIN_SEC) - 150) / 2))
-        v = min(min(n, turns) * turn_gn(turn_tokens), float(cap or RUNG_DEFAULT_CAP) * blocks) * VOUCHER_PER_GN
-        rate = v / (float(esc) + float(fee or 0))
+        blocks = max(0.0, min(dur - WINDOW_MARGIN_BLOCKS, (max(timeout, dur + MAXDUR_MARGIN_SEC) - 150) / 2))
+        v = min(min(n, turns) * turn_gn(turn_tokens),
+                float(cap or RUNG_DEFAULT_CAP) * RUNG_CAP_USE * blocks) * VOUCHER_PER_GN
+        # Dư 25%: miner nhanh hơn dự kiến thì không phải dừng sớm vì hết escrow.
+        need = (Decimal(str(v)) / SETTLED_SHARE * Decimal("1.25")).quantize(Decimal("0.01"), rounding=ROUND_UP)
+        pay = max(esc, floor, min(need, escrow_max))
+        v = min(v, float(pay * SETTLED_SHARE))
+        rate = v * chance / (float(pay) + float(fee or 0))
         if best is None or (rate, dur) > (best["rate"], best["duration"]):
-            best = {"escrow": esc, "turns": n, "duration": dur, "voucher": v, "rate": rate}
+            best = {"escrow": pay, "min_escrow": esc, "turns": n, "duration": dur, "voucher": v, "rate": rate}
     return best
 
 
@@ -952,6 +971,7 @@ export function patch(file) {
 }
 const log = (m) => process.stderr.write(`[turns] ${m}\n`);
 const RETRY_MS = 180_000;
+const WINDOW_MARGIN = 240n;
 // The SDK takes the first offer that fits the escrow. Keep only offers with at least the turns the agent sized for.
 export function pickOffers(offers, pick) {
   if (!pick) return offers;
@@ -1003,8 +1023,13 @@ export async function extraTurns(c, cfg = JSON.parse(readFileSync(new URL("./tur
       if (up + longest * 1.25 >= cfg.serveSec) { why = "time"; break; }
       // The pallet settles at most cap x elapsed blocks: never verify work that could not settle in time.
       const byClock = block - channel.openedAt + BigInt(Math.max(0, Math.floor((cfg.settleSec - up) / 2)));
-      const byChain = channel.maxDuration - 150n;
+      const byChain = channel.maxDuration - WINDOW_MARGIN;
       if (c.session.aggregateGn() + biggest > cap * (byClock < byChain ? byClock : byChain)) { why = "capacity"; break; }
+      // A turn that ends too late cannot be closed inside the channel's window.
+      if (block - channel.openedAt + BigInt(Math.ceil(longest / 1.5)) >= byChain) { why = "window"; break; }
+      if (c.forceSettlePayable(c.rt.basePerTurn, done + 1, c.session.aggregateGn() + biggest, c.pricePerGn) > c.maxFlop) {
+        why = "escrow"; break;
+      }
       let timer;
       const turn = c.session.chatTurn({ ...c.request, messages: [{ role: "user", content: cfg.prompts[done - 1] }] }, (t) => {
         if (c.forceSettlePayable(c.rt.basePerTurn, done + 1, c.session.aggregateGn() + t.gN, c.pricePerGn) > c.maxFlop) {
@@ -2866,9 +2891,18 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             except Exception as e:
                 offer_cache[k] = ("err", type(e).__name__)
                 continue
+            st_m = mstate(m)
+            cap_m = st_m.get("cap")
+            if not cap_m and miner_cap_fn is not None:
+                try:
+                    cap_m = miner_cap_fn(m["miner"])
+                except Exception:
+                    cap_m = None
+            chance = max(1, rate_tier(st_m.get("rate")) + rate_tier(own_rate(st_m, now))) / 20
             rungs[k] = best_rung(offer_cache[k][1], m["miner"], m["model_hash"], escrow_max=min(room), fee=fee_est or 0,
                                  turns=cfg["turns"], turn_tokens=cfg["context_bytes"] / TURN_BYTES_PER_TOKEN + cfg["max_tokens"],
-                                 cap=mstate(m).get("cap"), timeout=cfg["timeout"] + rpc0, max_duration=dur_max)
+                                 cap=cap_m, timeout=cfg["timeout"] + rpc0, max_duration=dur_max,
+                                 floor=cfg["min_escrow"], chance=chance)
         top = max((r["rate"] for r in rungs.values() if r), default=0.0)
 
         def _rate_step(m):
@@ -2969,7 +3003,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                                             f"FLOP_DIRECT_MIN_VOUCHER_PER_FLOP {cfg['min_rate']:g} — chờ giá tốt hơn")
                         break                                          # miner đã xếp theo voucher/FLOP
                     max_flop = _flop_str(rung["escrow"])
-                    info = {**info, "min_escrow": rung["escrow"], "max_duration": rung["duration"]}
+                    info = {**info, "min_escrow": rung["min_escrow"], "max_duration": rung["duration"]}
                 if info["max_duration"]:
                     sess_timeout = max(sess_timeout, int(info["max_duration"]) + MAXDUR_MARGIN_SEC + rpc_s)
                 esc = _flop_str(info["min_escrow"])
@@ -3170,7 +3204,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 ctx = cfg["context_bytes"] if prompt_i != question_i else 0
                 write_turns(work, [build_prompt(plist[(p_idx + k) % len(plist)], p_idx + k, ctx)
                                    for k in range(1, n_turns)], int(sess_timeout),
-                            pick={"minEscrow": str(int(rung["escrow"] * 10 ** 18)), "turns": rung["turns"],
+                            pick={"minEscrow": str(int(rung["min_escrow"] * 10 ** 18)), "turns": rung["turns"],
                                   "duration": rung["duration"], "need": min(rung["turns"], n_turns)} if rung else None)
             base, ks = cli_command(work, list(env_run), name=f"flop-direct-{secrets.token_hex(6)}", turns=n_turns > 1)
             cmd = base + ["--network", network, "--rpc-timeout", str(rpc_s * 1000), "--keystore", ks,

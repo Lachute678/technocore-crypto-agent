@@ -451,6 +451,7 @@ jobs:
           # Số lượt hỏi trong một kênh (1..64, trống = 1): cùng escrow và phí mở, G_n cộng dồn.
           FLOP_DIRECT_TURNS: ${{ vars.FLOP_DIRECT_TURNS }}
           FLOP_DIRECT_MIN_VOUCHER_PER_FLOP: ${{ vars.FLOP_DIRECT_MIN_VOUCHER_PER_FLOP }}
+          FLOP_DIRECT_MIN_ESCROW: ${{ vars.FLOP_DIRECT_MIN_ESCROW }}
           FLOP_DIRECT_BREAKER_RESET: ${{ vars.FLOP_DIRECT_BREAKER_RESET }}
           FLOP_DIRECT_MAX_PER_DAY: ${{ vars.FLOP_DIRECT_MAX_PER_DAY }}
           # Trải đều trần ngày (mặc định bật): đến giờ h UTC chỉ cam kết tới trần × (h+1)/WINDOW_H (mặc định 20),
