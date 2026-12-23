@@ -3013,6 +3013,19 @@ def test_recover_failures_alert_after_max_tries():
     assert sum("lấy lại escrow" in a for a in alerts) == 1
 
 
+def test_recover_waits_without_a_try_when_the_wallet_cannot_pay_the_fee():
+    st = _settle_unknown({})
+    t1, logs = NOW + fd.RECOVER_AFTER_SEC + 60, []
+    fee = fd.fee_per_mult() * 50                                                # hệ số phí 50 -> phí hoàn ~0.75
+    cli = RecoverCLI(recover={CH2: {"state": "open", "action": "timeout", "ok": False, "error": "SubmissionError"}})
+    st[fd.KEY]["pending"][0]["max_flop"] = 6
+    step(st, cli, explorer={CH2: _locked()}, now=t1, fee_fn=lambda: fee, balance_fn=lambda a: 0.73, log=logs.append)
+    assert cli.recover_calls == [] and not st[fd.KEY]["pending"][0].get("rec_tries")
+    assert any("chờ lấy lại escrow 1 kênh" in x for x in logs)
+    step(st, cli, explorer={CH2: _locked()}, now=t1 + 60, fee_fn=lambda: fee, balance_fn=lambda a: 0.8)
+    assert len(cli.recover_calls) == 1 and st[fd.KEY]["pending"][0]["rec_tries"] == 1
+
+
 def test_recover_waits_for_a_fresh_rpc_and_skips_local_cli(monkeypatch):
     st = _settle_unknown({})
     cli = RecoverCLI(recover={CH2: {"state": "open", "action": "timeout", "ok": True, "tx": "0xt"}})
@@ -4607,14 +4620,39 @@ def test_extra_turns_stop_conditions(tmp_path, cfg, done, why):
 
 
 @pytest.mark.skipif(not _NODE, reason="cần node")
+def test_chain_reads_wait_for_the_rpc_to_reconnect(tmp_path):
+    fd.write_turns(str(tmp_path), ["p2"], 1700)
+    (tmp_path / "s.mjs").write_text("""import { steady } from "./turns.mjs";
+let clock = 0; const env = { now: () => clock, sleep: async (ms) => { clock += ms; } };
+const mk = (fails, msg) => { let n = 0; return Object.assign(async (x) => { n++; if (n <= fails) throw new Error(msg); return x; }, { count: () => n }); };
+const ws = "WebSocket is not connected", look = "cooperative settlement lifetime lookup failed", out = {};
+let snap = mk(5, ws), close = mk(2, look), rt = steady({ snapshot: snap, close, pause: 1 }, env);
+out.snap = [await rt.snapshot(7), snap.count()]; out.close = [await rt.close(8), close.count()];
+clock = 0; snap = mk(1e9, ws); rt = steady({ snapshot: snap, close }, env);
+out.gone = await rt.snapshot(1).catch((e) => e.message); out.waited = clock;
+close = mk(1, "cooperative close and reconciliation failed"); rt = steady({ snapshot: snap, close }, env);
+out.sent = [await rt.close(1).catch((e) => e.message), close.count()];
+console.log(JSON.stringify(out));
+""", encoding="utf-8")
+    r = subprocess.run([_NODE, str(tmp_path / "s.mjs")], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert out["snap"] == [7, 6] and out["close"] == [8, 3]
+    assert out["gone"] == "WebSocket is not connected" and 180_000 <= out["waited"] <= 190_000
+    assert out["sent"] == ["cooperative close and reconciliation failed", 1]     # đã gửi miner: không gửi lại
+
+
+@pytest.mark.skipif(not _NODE, reason="cần node")
 def test_turns_patch_inserts_one_call_or_leaves_the_file_alone(tmp_path):
     fd.write_turns(str(tmp_path), ["p2"], 1700)
     f = tmp_path / "direct-session.js"
-    src = 'a\n        let settlement;\n        stage = "settlement";\nb\n'
+    src = ('    const rt = runtime ?? await createDirectSessionRuntime(options);\n    const identity = 1;\n'
+           'a\n        let settlement;\n        stage = "settlement";\nb\n')
     f.write_bytes(src.encode())
     run = lambda: subprocess.run([_NODE, str(tmp_path / "turns.mjs"), "patch", str(f)], capture_output=True).returncode
     assert run() == 0
     out = f.read_text(encoding="utf-8")
     assert out.count("extraTurns(") == 1 and out.index("extraTurns(") < out.index("let settlement;")
+    assert out.count(".steady(runtime ?? await createDirectSessionRuntime(options));") == 1
     f.write_text("khac\n", encoding="utf-8")
     assert run() != 0 and f.read_text(encoding="utf-8") == "khac\n"

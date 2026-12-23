@@ -885,6 +885,9 @@ def cli_fee_ceiling() -> int:
 # ghi vào /work rồi chèn MỘT lời gọi vào direct-session.js của SDK (bản sao tạm trong container --rm), ngay trước bước tất
 # toán: mọi kiểm tra biên nhận, tất toán và hoàn tiền vẫn là của SDK. Không khớp chỗ chèn -> chạy một lượt như cũ.
 # Một lượt phụ hỏng thì dừng thêm lượt và tất toán phần đã kiểm chứng.
+# RPC RỚT GIỮA PHIÊN (23/12 09:05-09:40 VN): SDK đọc chain một lần, "WebSocket is not connected" là bỏ phiên, và bước khôi phục
+# chạy ngay lúc còn mất kết nối cũng hỏng -> 2 kênh đã làm việc nằm khoá 12 FLOP. `steady` bọc hai hàm đọc chain của phiên:
+# thử lại tới RETRY_MS trong lúc polkadot-js tự nối lại. Chỉ đọc; `close` chỉ thử lại khi CHƯA gửi gì cho miner.
 CLI_SESSION_JS = "node_modules/@flop-labs/sdk/dist/compute-channel/direct-session.js"
 TURNS_MAX = 64
 TURNS_SETTLE_RESERVE_SEC = 420       # chừa cho tất toán (chờ công suất, close, finality) trong FLOP_DIRECT_TIMEOUT_SEC
@@ -892,12 +895,42 @@ TURNS_JS = r"""import { readFileSync, writeFileSync } from "node:fs";
 const ANCHOR = `        let settlement;\n        stage = "settlement";\n`;
 const CALL = `        await (await import("/work/turns.mjs")).extraTurns({ session, request, receipt, rt, channelId,`
   + ` pricePerGn: opened.pricePerGn, maxFlop: options.maxFlop, limit: signed ? signed.offer.maxTurns : 1, forceSettlePayable });\n`;
+const RT = `    const rt = runtime ?? await createDirectSessionRuntime(options);\n    const identity`;
+const STEADY = `    const rt = (await import("/work/turns.mjs")).steady(runtime ?? await createDirectSessionRuntime(options));\n    const identity`;
 export function patch(file) {
   const src = readFileSync(file, "utf8");
-  if (src.split(ANCHOR).length !== 2) throw new Error("anchor not found");
-  writeFileSync(file, src.replace(ANCHOR, () => CALL + ANCHOR));
+  if (src.split(ANCHOR).length !== 2 || src.split(RT).length !== 2) throw new Error("anchor not found");
+  writeFileSync(file, src.replace(ANCHOR, () => CALL + ANCHOR).replace(RT, () => STEADY));
 }
 const log = (m) => process.stderr.write(`[turns] ${m}\n`);
+const RETRY_MS = 180_000;
+// Retry chain reads while the RPC socket reconnects. Nothing here signs or submits a transaction.
+export function steady(rt, { now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), callMs = 45_000 } = {}) {
+  const retry = (name, call, again) => async (...args) => {
+    const start = now();
+    for (let n = 1; ; n++) {
+      try {
+        const v = await call(...args);
+        if (n > 1) log(`${name}: RPC back after ${Math.round((now() - start) / 1000)} s`);
+        return v;
+      } catch (e) {
+        if (!again(e) || now() - start >= RETRY_MS) throw e;
+        if (n === 1) log(`${name}: ${String(e?.message ?? e).slice(0, 120)}; retrying`);
+        await sleep(3000);
+      }
+    }
+  };
+  const { snapshot, close } = rt;
+  const bounded = (id) => {
+    let timer;
+    const late = new Promise((_, no) => { timer = setTimeout(() => no(new Error("chain read timed out")), callMs); });
+    return Promise.race([snapshot(id), late]).finally(() => clearTimeout(timer));
+  };
+  rt.snapshot = retry("snapshot", bounded, () => true);
+  // This one error is raised before the close request leaves for the miner.
+  rt.close = retry("close", close, (e) => String(e?.message) === "cooperative settlement lifetime lookup failed");
+  return rt;
+}
 export async function extraTurns(c, cfg = JSON.parse(readFileSync(new URL("./turns.json", import.meta.url), "utf8")),
   uptime = () => process.uptime()) {
   const limit = Math.min(cfg.prompts.length + 1, Number(c.limit));
@@ -2291,6 +2324,23 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     f"quá đắt so với escrow (cần escrow >= {_flop_str((rfee * RECOVER_MIN_GAIN).quantize(Decimal('0.01')))}"
                     " FLOP); thử lại khi phí xuống")
                 to_recover = [c for c in to_recover if c not in held]
+            # Ví không đủ trả phí hoàn: RPC từ chối giao dịch ("outcome unconfirmed (SubmissionError)") và mỗi lần như thế
+            # tốn một lượt thử — hết RECOVER_MAX_TRIES là bỏ kênh dù sau đó phí xuống hay faucet về (23/12: 3 kênh, 15.4
+            # FLOP, ví 0.73, phí ~0.72-1.5). Chờ, không tính lượt thử.
+            bal = None
+            if to_recover and balance_fn is not None:
+                try:
+                    bal = balance_fn(addr)
+                    bal = Decimal(str(bal)) if bal is not None else None
+                except Exception:
+                    bal = None
+            if bal is not None and bal.is_finite() and bal < rfee:
+                out["recover_wait_funds"] = len(to_recover)
+                log(f"[direct] chờ lấy lại escrow {len(to_recover)} kênh — ví còn {_flop_str(bal.quantize(Decimal('0.001')))} "
+                    f"FLOP, phí hoàn ~{rfee:.3f} FLOP; thử lại khi phí xuống hoặc có tiền")
+                to_recover = []
+            # Kênh nhiều tiền nhất trước: hoàn xong một kênh là đủ phí cho các kênh sau.
+            to_recover.sort(key=lambda c: esc_of.get(str(c).lower()) or Decimal(0), reverse=True)
     # Lấy lại escrow theo lô VỪA thời gian còn lại của lượt (mỗi kênh ~90 s + 150 s khởi động), không phải cả lô hoặc
     # không gì: trước đây điều kiện tính cho cả 8 kênh (870 s) mà bước này chạy khi lượt đã đi ~380/1020 s -> 7 kênh
     # PendingAck quá hạn bị bỏ qua MỖI lượt, không một dòng log (30/11).
