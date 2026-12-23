@@ -4443,3 +4443,68 @@ def test_rpc_post_does_not_retry_other_errors():
         return _Resp(503)
     assert ac._rpc_post_retry_429("https://rpc", {}, 5, sleep=lambda s: 1 / 0, post=post).status_code == 503
     assert len(calls) == 1
+
+
+# --- đề dài (FLOP_DIRECT_CONTEXT_BYTES) ---------------------------------------------------------------------------
+def _prompt_of(call):
+    return call["cmd"][call["cmd"].index("--prompt") + 1]
+
+
+def test_context_off_by_default_sends_the_question_as_before():
+    cli = CLI()
+    step({}, cli, prompts=["x" * 5000])
+    assert _prompt_of(cli.sessions()[0]) == "x" * fd.QUESTION_MAX_CHARS
+    assert fd.config()[0]["context_bytes"] == 0
+
+
+def test_context_sends_a_bounded_source_excerpt_that_rotates(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_CONTEXT_BYTES", "90000")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "2")                    # escrow cố định, như cấu hình đang chạy
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "3")
+    cli = MultiCLI()
+    step({}, cli, prompts=["cau hoi rieng"])
+    sent = [_prompt_of(c) for c in cli.sessions()]
+    assert len(sent) == 3 and len(set(sent)) == 3                      # mỗi phiên một đoạn khác
+    for p in sent:
+        assert 60000 < len(p.encode()) <= 90000 and p.endswith("cau hoi rieng")
+        assert fd.est_tokens(p) <= fd.CONTEXT_MAX_TOKENS + 1
+
+
+def test_context_that_does_not_fit_an_auto_sized_session_falls_back_to_the_question(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_CONTEXT_BYTES", "90000")           # không đặt MAX_FLOP: escrow tự định cỡ
+    cli = CLI()
+    step({}, cli, prompts=["cau hoi rieng"])
+    assert _prompt_of(cli.sessions()[0]) == "cau hoi rieng"
+
+
+def test_context_never_exceeds_one_argument_or_the_model_window():
+    ascii_src = [("flop_a.py", ["a" * 99] * 5000)]
+    viet_src = [("flop_b.py", ["ệ" * 50] * 5000)]
+    for src in (ascii_src, viet_src):
+        for i in range(8):
+            p = fd.build_prompt("q", i, 10 ** 9, src)
+            assert len(p.encode()) <= fd.CONTEXT_MAX_BYTES < 128 * 1024
+            assert fd.est_tokens(p) <= fd.CONTEXT_MAX_TOKENS + 1
+
+
+def test_context_wraps_around_and_survives_missing_sources():
+    src = [("flop_a.py", ["aaa_1"]), ("flop_b.py", ["bbb_2"])]
+    p = fd.build_prompt("q", 7, 50000, src)
+    assert p.count("aaa_1") == 1 and p.count("bbb_2") == 1                 # nguồn ngắn hơn trần: không lặp đoạn
+    assert fd.build_prompt("q", 0, 50000, []) == "q"
+    assert fd.build_prompt("q", 0, 100, src) == "q"                    # trần quá nhỏ cho cả phần yêu cầu
+
+
+def test_context_reads_only_shipped_modules(tmp_path, monkeypatch):
+    for n in ("state.json", ".env", "flop_secret.txt", "notes.py", "FLOP_HANDOFF.MD"):
+        (tmp_path / n).write_text("SECRET")
+    (tmp_path / "flop_x.py").write_text("ok = 1")
+    monkeypatch.setattr(fd, "__file__", str(tmp_path / "flop_direct.py"))
+    assert [n for n, _ in fd.context_sources()] == ["flop_x.py"]
+
+
+@pytest.mark.parametrize("raw", ["abc", "-1", "110001", "1.5"])
+def test_bad_context_bytes_is_a_config_error(monkeypatch, raw):
+    monkeypatch.setenv("FLOP_DIRECT_CONTEXT_BYTES", raw)
+    cfg, errs = fd.config()
+    assert cfg["context_bytes"] == 0 and any("FLOP_DIRECT_CONTEXT_BYTES" in e for e in errs)

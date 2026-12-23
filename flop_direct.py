@@ -81,6 +81,13 @@ DEFAULT_GN_PER_TOKEN = 2.0           # GFLOP/token khi không suy được cỡ 
 DEFAULT_MAX_OVERPAY = 3.0            # minEscrow > 3 lần chi phí việc ước lượng ...
 DEFAULT_OVERPAY_MIN = Decimal("1")   # ... và dư >= 1 FLOP -> không mua (FLOP_DIRECT_MAX_OVERPAY / _OVERPAY_MIN_FLOP)
 MIN_TOKENS = 16
+# ĐỀ DÀI (FLOP_DIRECT_CONTEXT_BYTES, mặc định 0 = tắt). Voucher Agent từ runtime 1.14.57 = min(chi, 2e-8 x G_n) và G_n tính
+# cả token ĐỀ (docs.flop.network/docs/testnet-vouchers), nên đề ~40 token chỉ được ~0.00033 voucher dù cọc 20 FLOP. Bật
+# lên thì mỗi phiên nhờ model review một đoạn MÃ NGUỒN của chính agent (repo công khai), đoạn xoay theo prompt_idx.
+# Trần: đề đi qua MỘT tham số dòng lệnh (Linux giới hạn 128 KiB) và phải vừa cửa sổ 40960 token của Qwen3-14B cùng câu trả lời.
+QUESTION_MAX_CHARS = 4000
+CONTEXT_MAX_BYTES = 110_000
+CONTEXT_MAX_TOKENS = 30_000          # theo est_tokens (ước lượng dư)
 GNPT_EMA = 0.5                       # trọng số số đo mới khi học GFLOP/token từ kênh đã settle
 _HASH_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
 DEFAULT_MAX_PER_DAY = 25.0         # FLOP escrow tối đa mỗi ngày UTC
@@ -448,6 +455,13 @@ def config() -> tuple:
         errs.append("FLOP_DIRECT_MAX_TOKENS phải là số nguyên dương")
         max_tokens = 1024
     try:
+        context_bytes = int(_env("FLOP_DIRECT_CONTEXT_BYTES") or 0)
+        if not 0 <= context_bytes <= CONTEXT_MAX_BYTES:
+            raise ValueError
+    except ValueError:
+        errs.append(f"FLOP_DIRECT_CONTEXT_BYTES phải là số nguyên 0..{CONTEXT_MAX_BYTES} (0 = tắt)")
+        context_bytes = 0
+    try:
         price = Decimal(_env("FLOP_DIRECT_PRICE_PER_GN")) if _env("FLOP_DIRECT_PRICE_PER_GN") else None
         if price is not None and not (price > 0):
             raise InvalidOperation
@@ -477,7 +491,7 @@ def config() -> tuple:
            "default_cap": max(0.1, _num("FLOP_DIRECT_DEFAULT_CAP_GFS", DEFAULT_CAP_GFS)),
            "max_flop": format(max_flop, "f") if max_flop is not None else None,
            "escrow_cap": escrow_cap,
-           "max_tokens": max_tokens, "via": via, "max_duration": max_duration,
+           "max_tokens": max_tokens, "context_bytes": context_bytes, "via": via, "max_duration": max_duration,
            "per_run": max(1, int(_num("FLOP_DIRECT_MAX_PER_RUN", DEFAULT_MAX_PER_RUN))),
            "max_pending": max(1, int(_num("FLOP_DIRECT_MAX_PENDING", DEFAULT_MAX_PENDING))),
            "per_day": _num("FLOP_DIRECT_MAX_PER_DAY", DEFAULT_MAX_PER_DAY),
@@ -578,6 +592,68 @@ def model_size_b(slug: str):
         return float(m[-1]) if m else None
     except ValueError:
         return None
+
+
+def est_tokens(text: str) -> int:
+    """Ước lượng DƯ số token: ASCII 3 ký tự/token, ký tự ngoài ASCII (tiếng Việt) tính 1 token mỗi ký tự."""
+    ascii_n = sum(1 for c in text if c < "\x80")
+    return ascii_n // 3 + 1 + (len(text) - ascii_n)
+
+
+def context_sources() -> list:
+    """[(tên file, [dòng])] mã nguồn của agent, cạnh module này. Chỉ các module phát hành công khai — không bao giờ đọc
+    state.json, .env hay file khác, vì đề được gửi cho miner bên ngoài."""
+    root = os.path.dirname(os.path.abspath(__file__))
+    try:
+        names = sorted(n for n in os.listdir(root)
+                       if n in ("agent_cron.py", "token_manager.py") or re.fullmatch(r"flop_[a-z0-9_]+\.py", n))
+    except OSError:
+        return []
+    out = []
+    for n in names:
+        try:
+            with open(os.path.join(root, n), encoding="utf-8") as f:
+                out.append((n, f.read().split("\n")))
+        except (OSError, UnicodeDecodeError):
+            continue
+    return out
+
+
+def build_prompt(question: str, idx: int, context_bytes: int, sources=None) -> str:
+    """Đề gửi miner. context_bytes = 0 -> đúng câu hỏi (cắt QUESTION_MAX_CHARS) như cũ. Ngược lại: đoạn mã nguồn thứ `idx`
+    (vòng quanh, mỗi phiên một đoạn) + yêu cầu review + câu hỏi. Cả đề không vượt context_bytes / CONTEXT_MAX_BYTES byte
+    và CONTEXT_MAX_TOKENS token ước lượng."""
+    question = (question or "")[:QUESTION_MAX_CHARS]
+    limit = min(int(context_bytes or 0), CONTEXT_MAX_BYTES)
+    if limit <= 0:
+        return question
+    rows = [(n, i, ln) for n, lines in (context_sources() if sources is None else sources)
+            for i, ln in enumerate(lines, 1)]
+    if not rows:
+        return question
+    head = "Source excerpt from an open-source Python agent. Line numbers are not shown; each part names its file.\n"
+    task = ("\n\n---\nTask 1: review the excerpt above. List the most serious concrete bugs or risks, each with the "
+            "function name, the failing input and a fix. Say so if you find none.\nTask 2: " + question)
+    room_b = limit - len((head + task).encode("utf-8"))
+    room_t = CONTEXT_MAX_TOKENS - est_tokens(head + task)
+    sizes = [len(ln.encode("utf-8")) + 1 for _, _, ln in rows]
+    start_at, start, acc = (max(0, int(idx)) * limit) % sum(sizes), 0, 0
+    for start, size in enumerate(sizes):
+        acc += size
+        if acc > start_at:
+            break
+    parts, prev = [], None
+    for k in range(len(rows)):
+        name, no, ln = rows[(start + k) % len(rows)]
+        piece = ln + "\n"
+        if name != prev or no == 1:
+            piece = f"\n### {name} (from line {no})\n" + piece
+        b, t = len(piece.encode("utf-8")), est_tokens(piece)
+        if b > room_b or t > room_t:
+            break
+        room_b, room_t, prev = room_b - b, room_t - t, name
+        parts.append(piece)
+    return head + "".join(parts) + task if parts else question
 
 
 def plan_session(*, prompt: str, max_tokens: int, gn_per_token: float, cap_gfs: float, price: Decimal,
@@ -2632,7 +2708,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             offer_ok = False                               # escrow đã khớp minEscrow của offer miner KÝ: miner tự xác nhận
             rpc_s = rpc_timeout_ms() // 1000               # CLI chờ kết nối RPC chừng này TRƯỚC khi làm gì on-chain
             sess_timeout = cfg["timeout"] + rpc_s
-            prompt_i = plist[int(g.get("prompt_idx") or 0) % len(plist)]
+            p_idx = int(g.get("prompt_idx") or 0)
+            question_i = build_prompt(plist[p_idx % len(plist)], p_idx, 0)
+            prompt_i = build_prompt(question_i, p_idx, cfg["context_bytes"])
             if cfg.get("max_duration"):
                 # CLI phải sống quá thời hạn kênh: SDK chỉ thu hồi escrow của kênh hỏng SAU openedAt + maxDuration.
                 sess_timeout = max(sess_timeout, int(cfg["max_duration"]) + MAXDUR_MARGIN_SEC + rpc_s)
@@ -2708,13 +2786,19 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                             break
                         if av < cap_eff:
                             cap_eff, limiter = av, "low_balance"
-                    plan, why = plan_session(
-                        prompt=prompt_i, max_tokens=cfg["max_tokens"], gn_per_token=gnpt,
+                    size_kw = dict(
+                        max_tokens=cfg["max_tokens"], gn_per_token=gnpt,
                         cap_gfs=float(cap or cfg["default_cap"]), price=Decimal(str(price or DEFAULT_PRICE_PER_GN)),
                         min_escrow=info["min_escrow"], escrow_cap=cap_eff,
                         settle_target=min(cfg["settle_target"], cfg["timeout"] - 60),
                         margin=cfg["margin"], max_duration=info["min_duration"],
                         max_overpay=cfg["max_overpay"] or None, overpay_min=cfg["overpay_min"])
+                    plan, why = plan_session(prompt=prompt_i, **size_kw)
+                    if plan is None and prompt_i != question_i:
+                        # Đề dài không vừa trần escrow / công suất miner: gửi riêng câu hỏi thay vì bỏ cả phiên.
+                        log(f"[direct] đề dài không vừa phiên này ({why}) — dùng đề ngắn")
+                        prompt_i = question_i
+                        plan, why = plan_session(prompt=prompt_i, **size_kw)
                     if plan is None:
                         # Hạn mức (trần ngày / trần chung / số dư) đã thu nhỏ phiên: phiên nhỏ không vừa trần escrow, hoặc
                         # minEscrow thành "quá đắt" so với phiên nhỏ — lỗi của hạn mức, không phải của miner: không phạt
@@ -2843,7 +2927,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             base, ks = cli_command(work, list(env_run), name=f"flop-direct-{secrets.token_hex(6)}")
             cmd = base + ["--network", network, "--rpc-timeout", str(rpc_s * 1000), "--keystore", ks,
                           "--password-env", PASSWORD_ENV, "--output", "agent", "session", "run", "--miner", m["miner"], "--model", m["model"],
-                          "--endpoint", m["endpoint"], "--prompt", prompt_i[:4000], "--max-flop", max_flop,
+                          "--endpoint", m["endpoint"], "--prompt", prompt_i, "--max-flop", max_flop,
                           "--max-tokens", str(tokens)]
             if cfg.get("max_duration"):
                 cmd += ["--max-duration", str(int(cfg["max_duration"]))]
