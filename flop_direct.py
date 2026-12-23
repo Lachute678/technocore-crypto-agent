@@ -911,7 +911,7 @@ export async function extraTurns(c, cfg = JSON.parse(readFileSync(new URL("./tur
       const up = uptime();
       if (up + longest * 1.25 >= cfg.serveSec) { why = "time"; break; }
       // The pallet settles at most cap x elapsed blocks: never verify work that could not settle in time.
-      const byClock = block - channel.openedAt + BigInt(Math.max(0, Math.floor((cfg.settleSec - up) / 1.5)));
+      const byClock = block - channel.openedAt + BigInt(Math.max(0, Math.floor((cfg.settleSec - up) / 2)));
       const byChain = channel.maxDuration - 150n;
       if (c.session.aggregateGn() + biggest > cap * (byClock < byChain ? byClock : byChain)) { why = "capacity"; break; }
       let timer;

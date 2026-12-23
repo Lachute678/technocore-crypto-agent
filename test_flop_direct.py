@@ -4595,7 +4595,7 @@ console.log(JSON.stringify({ done, sent }));
     ({}, 10, "limit"),                                                  # hết đề
     ({"limit": 3}, 3, "limit"),                                         # trần lượt của offer
     ({"sec": 400}, 3, "time"),                                          # hết giờ phục vụ (1280 s)
-    ({"cap": 3}, 3, "capacity"),                                        # công suất x thời gian còn lại
+    ({"cap": 4}, 3, "capacity"),                                        # công suất x thời gian còn lại
     ({"failAt": 2}, 3, "stopped: boom"),                                # lượt hỏng: giữ phần đã kiểm chứng
     ({"maxFlop": 3500}, 3, "turn tariff exceeds escrow"),
     ({"state": "Closed"}, 1, "channel not open"),
