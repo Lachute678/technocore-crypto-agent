@@ -462,6 +462,13 @@ def config() -> tuple:
         errs.append(f"FLOP_DIRECT_CONTEXT_BYTES phải là số nguyên 0..{CONTEXT_MAX_BYTES} (0 = tắt)")
         context_bytes = 0
     try:
+        turns = int(_env("FLOP_DIRECT_TURNS") or 1)
+        if not 1 <= turns <= TURNS_MAX:
+            raise ValueError
+    except ValueError:
+        errs.append(f"FLOP_DIRECT_TURNS phải là số nguyên 1..{TURNS_MAX} (1 = một lượt)")
+        turns = 1
+    try:
         price = Decimal(_env("FLOP_DIRECT_PRICE_PER_GN")) if _env("FLOP_DIRECT_PRICE_PER_GN") else None
         if price is not None and not (price > 0):
             raise InvalidOperation
@@ -491,7 +498,8 @@ def config() -> tuple:
            "default_cap": max(0.1, _num("FLOP_DIRECT_DEFAULT_CAP_GFS", DEFAULT_CAP_GFS)),
            "max_flop": format(max_flop, "f") if max_flop is not None else None,
            "escrow_cap": escrow_cap,
-           "max_tokens": max_tokens, "context_bytes": context_bytes, "via": via, "max_duration": max_duration,
+           "max_tokens": max_tokens, "context_bytes": context_bytes, "turns": turns,
+           "via": via, "max_duration": max_duration,
            "per_run": max(1, int(_num("FLOP_DIRECT_MAX_PER_RUN", DEFAULT_MAX_PER_RUN))),
            "max_pending": max(1, int(_num("FLOP_DIRECT_MAX_PENDING", DEFAULT_MAX_PENDING))),
            "per_day": _num("FLOP_DIRECT_MAX_PER_DAY", DEFAULT_MAX_PER_DAY),
@@ -872,7 +880,73 @@ def cli_fee_ceiling() -> int:
     return v if 50 < v <= CLI_FEE_CEILING_MAX else 0
 
 
-def cli_command(workdir: str, env_names, name: str = None) -> tuple:
+# NHIỀU LƯỢT TRONG MỘT KÊNH (FLOP_DIRECT_TURNS, mặc định 1 = như cũ). CLI `session run` chỉ gửi một lượt; voucher tính theo tổng
+# G_n đã kiểm chứng của kênh còn escrow/phí mở thì cố định, nên thêm lượt = thêm voucher cho cùng số FLOP. File này được
+# ghi vào /work rồi chèn MỘT lời gọi vào direct-session.js của SDK (bản sao tạm trong container --rm), ngay trước bước tất
+# toán: mọi kiểm tra biên nhận, tất toán và hoàn tiền vẫn là của SDK. Không khớp chỗ chèn -> chạy một lượt như cũ.
+# Một lượt phụ hỏng thì dừng thêm lượt và tất toán phần đã kiểm chứng.
+CLI_SESSION_JS = "node_modules/@flop-labs/sdk/dist/compute-channel/direct-session.js"
+TURNS_MAX = 64
+TURNS_SETTLE_RESERVE_SEC = 420       # chừa cho tất toán (chờ công suất, close, finality) trong FLOP_DIRECT_TIMEOUT_SEC
+TURNS_JS = r"""import { readFileSync, writeFileSync } from "node:fs";
+const ANCHOR = `        let settlement;\n        stage = "settlement";\n`;
+const CALL = `        await (await import("/work/turns.mjs")).extraTurns({ session, request, receipt, rt, channelId,`
+  + ` pricePerGn: opened.pricePerGn, maxFlop: options.maxFlop, limit: signed ? signed.offer.maxTurns : 1, forceSettlePayable });\n`;
+export function patch(file) {
+  const src = readFileSync(file, "utf8");
+  if (src.split(ANCHOR).length !== 2) throw new Error("anchor not found");
+  writeFileSync(file, src.replace(ANCHOR, () => CALL + ANCHOR));
+}
+const log = (m) => process.stderr.write(`[turns] ${m}\n`);
+export async function extraTurns(c, cfg = JSON.parse(readFileSync(new URL("./turns.json", import.meta.url), "utf8")),
+  uptime = () => process.uptime()) {
+  const limit = Math.min(cfg.prompts.length + 1, Number(c.limit));
+  let done = 1, biggest = c.receipt.gN, longest = 0, why = "limit";
+  try {
+    for (; done < limit; done++) {
+      const { block, channel } = await c.rt.snapshot(c.channelId);
+      if (!channel || channel.state !== "Open") { why = "channel not open"; break; }
+      const caps = [channel.snapshotCap ?? 0n, channel.currentCap ?? 0n];
+      const cap = caps[0] < caps[1] ? caps[0] : caps[1];
+      const up = uptime();
+      if (up + longest * 1.25 >= cfg.serveSec) { why = "time"; break; }
+      // The pallet settles at most cap x elapsed blocks: never verify work that could not settle in time.
+      const byClock = block - channel.openedAt + BigInt(Math.max(0, Math.floor((cfg.settleSec - up) / 1.5)));
+      const byChain = channel.maxDuration - 150n;
+      if (c.session.aggregateGn() + biggest > cap * (byClock < byChain ? byClock : byChain)) { why = "capacity"; break; }
+      let timer;
+      const turn = c.session.chatTurn({ ...c.request, messages: [{ role: "user", content: cfg.prompts[done - 1] }] }, (t) => {
+        if (c.forceSettlePayable(c.rt.basePerTurn, done + 1, c.session.aggregateGn() + t.gN, c.pricePerGn) > c.maxFlop) {
+          throw new Error("turn tariff exceeds escrow");
+        }
+      });
+      turn.catch(() => {});
+      const late = new Promise((_, no) => {
+        timer = setTimeout(() => no(new Error("turn timed out")), Math.max(1, cfg.serveSec + 60 - up) * 1000);
+      });
+      try {
+        const r = await Promise.race([turn, late]);
+        if (r.gN > biggest) biggest = r.gN;
+      } finally { clearTimeout(timer); }
+      longest = Math.max(longest, uptime() - up);
+    }
+  } catch (e) { why = `stopped: ${String(e?.message ?? e).slice(0, 160)}`; }
+  log(`${done} turns, G_n ${c.session.aggregateGn()}, ${why}`);
+  return done;
+}
+if (process.argv[2] === "patch") patch(process.argv[3]);
+"""
+
+
+def write_turns(workdir: str, prompts: list, timeout: int) -> None:
+    """Ghi turns.mjs + turns.json (đề của các lượt 2..N) cho container. Mốc giờ tính từ lúc CLI khởi động."""
+    with open(os.path.join(workdir, "turns.mjs"), "w", encoding="utf-8", newline="\n") as f:
+        f.write(TURNS_JS)
+    with open(os.path.join(workdir, "turns.json"), "w", encoding="utf-8") as f:
+        json.dump({"prompts": prompts, "serveSec": timeout - TURNS_SETTLE_RESERVE_SEC, "settleSec": timeout - 150}, f)
+
+
+def cli_command(workdir: str, env_names, name: str = None, turns: bool = False) -> tuple:
     """(lệnh gốc, đường dẫn keystore mà CLI thấy). Mặc định image Docker ghim digest; FLOP_DIRECT_CLI =
     lệnh cục bộ (vd `node /path/cli.js`) cho môi trường không có Docker. Biến môi trường chỉ truyền TÊN
     (`-e NAME`) — giá trị không bao giờ nằm trên dòng lệnh. FLOP_DIRECT_IMAGE không ghim digest bị bỏ, dùng image
@@ -889,6 +963,10 @@ def cli_command(workdir: str, env_names, name: str = None) -> tuple:
     for n in env_names:
         cmd += ["-e", n]
     ceiling = cli_fee_ceiling()
+    turns_sh = (f"node /work/turns.mjs patch {CLI_SESSION_JS} >/dev/null 2>&1"
+                ' || echo "[turns] không chèn được nhiều lượt, CLI chạy một lượt" >&2; ') if turns else ""
+    if not ceiling and turns_sh:
+        return cmd + ["--entrypoint", "sh", image, "-c", turns_sh + 'exec node dist/cli.js "$@"', "flop"], "/work/keystore.json"
     if ceiling:
         # Nâng trần hệ số phí của SDK trong container (chỉ bản sao tạm của container, --rm) rồi chạy CLI như entrypoint
         # gốc (`node dist/cli.js`, cwd /app). Không khớp được dòng hằng số (image đổi bố cục) -> chạy CLI với trần mặc
@@ -897,7 +975,7 @@ def cli_command(workdir: str, env_names, name: str = None) -> tuple:
         script = (f'sed -i "s/= 50n \\* FEE_MULTIPLIER_SCALE;/= {ceiling}n * FEE_MULTIPLIER_SCALE;/" {CLI_FEE_GUARD_JS}'
                   f' 2>/dev/null; grep -q "{pat}" {CLI_FEE_GUARD_JS} 2>/dev/null'
                   f' || echo "[fee-ceiling] không vá được trần phí, CLI giữ mặc định 50x" >&2;'
-                  ' exec node dist/cli.js "$@"')
+                  f' {turns_sh}exec node dist/cli.js "$@"')
         return cmd + ["--entrypoint", "sh", image, "-c", script, "flop"], "/work/keystore.json"
     return cmd + [image], "/work/keystore.json"
 
@@ -2924,7 +3002,14 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             env_run = {PASSWORD_ENV: password}
             if indexer_url:
                 env_run["FLOP_INDEXER_URL"] = str(indexer_url).rstrip("/")
-            base, ks = cli_command(work, list(env_run), name=f"flop-direct-{secrets.token_hex(6)}")
+            # Lượt phụ chỉ khi chạy bằng Docker (mã SDK trong container là bản sao tạm) và còn đủ giờ để phục vụ + tất toán.
+            n_turns = 1
+            if cfg["turns"] > 1 and not _env("FLOP_DIRECT_CLI") and sess_timeout >= 2 * TURNS_SETTLE_RESERVE_SEC:
+                n_turns = cfg["turns"]
+                ctx = cfg["context_bytes"] if prompt_i != question_i else 0
+                write_turns(work, [build_prompt(plist[(p_idx + k) % len(plist)], p_idx + k, ctx)
+                                   for k in range(1, n_turns)], int(sess_timeout))
+            base, ks = cli_command(work, list(env_run), name=f"flop-direct-{secrets.token_hex(6)}", turns=n_turns > 1)
             cmd = base + ["--network", network, "--rpc-timeout", str(rpc_s * 1000), "--keystore", ks,
                           "--password-env", PASSWORD_ENV, "--output", "agent", "session", "run", "--miner", m["miner"], "--model", m["model"],
                           "--endpoint", m["endpoint"], "--prompt", prompt_i, "--max-flop", max_flop,
@@ -3030,7 +3115,10 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             dirty = True
             # Đề đã gửi tới miner (kể cả khi kết quả không rõ / kênh lỗi): xoay sang đề khác. Trước đây chỉ xoay khi
             # thành công -> phiên sau gửi LẠI cùng đề, prompt_hash trùng trên chain (tín hiệu lặp việc).
-            g["prompt_idx"] = int(g.get("prompt_idx") or 0) + 1
+            g["prompt_idx"] = int(g.get("prompt_idx") or 0) + n_turns
+            for ln in str(se or "").splitlines():
+                if ln.startswith("[turns] "):
+                    log(f"[direct] {ln[:240]}")
             if rc is None:
                 log(f"[direct] phiên với miner {m['miner'][:8]}… quá {sess_timeout}s, bị ngắt — không rõ kết quả"
                     + (f" | CLI in cuối: {_tail(se) or _tail(so)}" if (se or so) else " | CLI không in gì"))

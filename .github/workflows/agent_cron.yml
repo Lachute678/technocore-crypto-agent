@@ -448,6 +448,8 @@ jobs:
           # Đề dài: ghép đoạn mã nguồn của agent (byte, tối đa 110000; trống/0 = tắt) để model review, G_n và
           # voucher mỗi kênh tăng theo.
           FLOP_DIRECT_CONTEXT_BYTES: ${{ vars.FLOP_DIRECT_CONTEXT_BYTES }}
+          # Số lượt hỏi trong một kênh (1..64, trống = 1): cùng escrow và phí mở, G_n cộng dồn.
+          FLOP_DIRECT_TURNS: ${{ vars.FLOP_DIRECT_TURNS }}
           FLOP_DIRECT_BREAKER_RESET: ${{ vars.FLOP_DIRECT_BREAKER_RESET }}
           FLOP_DIRECT_MAX_PER_DAY: ${{ vars.FLOP_DIRECT_MAX_PER_DAY }}
           # Trải đều trần ngày (mặc định bật): đến giờ h UTC chỉ cam kết tới trần × (h+1)/WINDOW_H (mặc định 20),

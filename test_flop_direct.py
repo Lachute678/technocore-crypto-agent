@@ -3,6 +3,8 @@
 CLI chính thức và explorer được giả (runner/fetch_channel tiêm vào): không Docker, không Node, không mạng."""
 import json
 import os
+import subprocess
+import shutil
 import time
 
 import pytest
@@ -4508,3 +4510,111 @@ def test_bad_context_bytes_is_a_config_error(monkeypatch, raw):
     monkeypatch.setenv("FLOP_DIRECT_CONTEXT_BYTES", raw)
     cfg, errs = fd.config()
     assert cfg["context_bytes"] == 0 and any("FLOP_DIRECT_CONTEXT_BYTES" in e for e in errs)
+
+
+# --- nhiều lượt trong một kênh (FLOP_DIRECT_TURNS) ----------------------------------------------------------------
+_NODE = shutil.which("node")
+
+
+def _turns_file(call):
+    vol = next(a for a in call["cmd"] if a.endswith(":/work"))
+    return os.path.join(vol[: -len(":/work")], "turns.json")
+
+
+def test_turns_off_by_default_keeps_the_plain_command():
+    cmd, _ = fd.cli_command("/tmp/w", [])
+    assert "--entrypoint" not in cmd and fd.config()[0]["turns"] == 1
+
+
+@pytest.mark.parametrize("raw", ["0", "65", "x"])
+def test_bad_turns_is_a_config_error(monkeypatch, raw):
+    monkeypatch.setenv("FLOP_DIRECT_TURNS", raw)
+    cfg, errs = fd.config()
+    assert cfg["turns"] == 1 and any("FLOP_DIRECT_TURNS" in e for e in errs)
+
+
+def test_turns_send_distinct_excerpts_and_advance_the_rotation(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_TURNS", "4")
+    monkeypatch.setenv("FLOP_DIRECT_MAX_FLOP", "2")
+    monkeypatch.setenv("FLOP_DIRECT_CONTEXT_BYTES", "20000")
+    monkeypatch.setenv("FLOP_DIRECT_TIMEOUT_SEC", "1700")
+    got = {}
+
+    class C(CLI):
+        def __call__(self, cmd, env, timeout):
+            r = super().__call__(cmd, env, timeout)
+            if "run" in cmd and "session" in cmd:
+                got.update(json.load(open(_turns_file(self.calls[-1]), encoding="utf-8")), t=timeout)
+                return r[0], r[1], "noise\n[turns] 4 turns, G_n 5000000, limit\n"
+            return r
+
+    cli, st, logs = C(), {}, []
+    step(st, cli, prompts=["cau A", "cau B"], log=logs.append)
+    first = _prompt_of(cli.sessions()[0])
+    assert len(got["prompts"]) == 3 and len({first, *got["prompts"]}) == 4
+    assert got["prompts"][0].endswith("cau B") and got["prompts"][1].endswith("cau A")
+    assert 0 < got["serveSec"] < got["settleSec"] < got["t"]
+    assert st[fd.KEY]["prompt_idx"] == 4 and any("[turns] 4 turns" in x for x in logs)
+    assert "turns.mjs patch" in " ".join(cli.sessions()[0]["cmd"])
+
+
+def test_turns_need_enough_time_and_a_container(monkeypatch):
+    monkeypatch.setenv("FLOP_DIRECT_TURNS", "4")
+    monkeypatch.setenv("FLOP_DIRECT_TIMEOUT_SEC", "600")                # không đủ giờ phục vụ + tất toán
+    cli, st = CLI(), {}
+    step(st, cli, prompts=["q"])
+    assert "turns.mjs" not in " ".join(cli.sessions()[0]["cmd"]) and st[fd.KEY]["prompt_idx"] == 1
+    monkeypatch.setenv("FLOP_DIRECT_TIMEOUT_SEC", "1700")
+    monkeypatch.setenv("FLOP_DIRECT_CLI", "node cli.js")
+    cli, st = CLI(), {}
+    step(st, cli, prompts=["q"])
+    assert "turns.mjs" not in " ".join(cli.sessions()[0]["cmd"]) and st[fd.KEY]["prompt_idx"] == 1
+
+
+def _run_js(tmp_path, body, **cfg):
+    fd.write_turns(str(tmp_path), [f"p{i}" for i in range(2, 11)], 1700)
+    (tmp_path / "t.mjs").write_text("""import { extraTurns } from "./turns.mjs";
+const sent = []; let gn = 1000n, clock = 100, opt = %s;
+const c = { channelId: 1, pricePerGn: 1n, maxFlop: 10n ** 9n, limit: opt.limit ?? 64, receipt: { gN: 1000n }, request: { model: "m", max_tokens: 5 },
+  forceSettlePayable: (b, n, g, p) => b * BigInt(n) + g * p,
+  rt: { basePerTurn: 1n, snapshot: async () => ({ block: 1000n, channel: { state: opt.state ?? "Open", openedAt: 900n, maxDuration: 1800n,
+    snapshotCap: BigInt(opt.cap ?? 1000), currentCap: 5000n } }) },
+  session: { aggregateGn: () => gn, chatTurn: async (r, pre) => { if (sent.length === opt.failAt) throw new Error("boom");
+    await pre({ gN: 1000n }); sent.push(r.messages[0].content + r.max_tokens); gn += 1000n; clock += opt.sec ?? 10; return { gN: 1000n }; } } };
+if (opt.maxFlop) c.maxFlop = BigInt(opt.maxFlop);
+const done = await extraTurns(c, undefined, () => clock);
+console.log(JSON.stringify({ done, sent }));
+""" % json.dumps(cfg) + body, encoding="utf-8")
+    r = subprocess.run([_NODE, str(tmp_path / "t.mjs")], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout), r.stderr
+
+
+@pytest.mark.skipif(not _NODE, reason="cần node")
+@pytest.mark.parametrize("cfg,done,why", [
+    ({}, 10, "limit"),                                                  # hết đề
+    ({"limit": 3}, 3, "limit"),                                         # trần lượt của offer
+    ({"sec": 400}, 3, "time"),                                          # hết giờ phục vụ (1280 s)
+    ({"cap": 3}, 3, "capacity"),                                        # công suất x thời gian còn lại
+    ({"failAt": 2}, 3, "stopped: boom"),                                # lượt hỏng: giữ phần đã kiểm chứng
+    ({"maxFlop": 3500}, 3, "turn tariff exceeds escrow"),
+    ({"state": "Closed"}, 1, "channel not open"),
+])
+def test_extra_turns_stop_conditions(tmp_path, cfg, done, why):
+    out, err = _run_js(tmp_path, "", **cfg)
+    assert out["done"] == done and len(out["sent"]) == done - 1 and why in err
+    assert out["sent"] == [f"p{i}5" for i in range(2, done + 1)]
+
+
+@pytest.mark.skipif(not _NODE, reason="cần node")
+def test_turns_patch_inserts_one_call_or_leaves_the_file_alone(tmp_path):
+    fd.write_turns(str(tmp_path), ["p2"], 1700)
+    f = tmp_path / "direct-session.js"
+    src = 'a\n        let settlement;\n        stage = "settlement";\nb\n'
+    f.write_text(src, encoding="utf-8", newline="\n")
+    run = lambda: subprocess.run([_NODE, str(tmp_path / "turns.mjs"), "patch", str(f)], capture_output=True).returncode
+    assert run() == 0
+    out = f.read_text(encoding="utf-8")
+    assert out.count("extraTurns(") == 1 and out.index("extraTurns(") < out.index("let settlement;")
+    f.write_text("khac\n", encoding="utf-8")
+    assert run() != 0 and f.read_text(encoding="utf-8") == "khac\n"
