@@ -469,6 +469,13 @@ def config() -> tuple:
         errs.append(f"FLOP_DIRECT_TURNS phải là số nguyên 1..{TURNS_MAX} (1 = một lượt)")
         turns = 1
     try:
+        min_rate = float(_env("FLOP_DIRECT_MIN_VOUCHER_PER_FLOP") or 0)
+        if not 0 <= min_rate < 1:
+            raise ValueError
+    except ValueError:
+        errs.append("FLOP_DIRECT_MIN_VOUCHER_PER_FLOP phải là số 0..1 (0 = tắt)")
+        min_rate = 0.0
+    try:
         price = Decimal(_env("FLOP_DIRECT_PRICE_PER_GN")) if _env("FLOP_DIRECT_PRICE_PER_GN") else None
         if price is not None and not (price > 0):
             raise InvalidOperation
@@ -498,7 +505,7 @@ def config() -> tuple:
            "default_cap": max(0.1, _num("FLOP_DIRECT_DEFAULT_CAP_GFS", DEFAULT_CAP_GFS)),
            "max_flop": format(max_flop, "f") if max_flop is not None else None,
            "escrow_cap": escrow_cap,
-           "max_tokens": max_tokens, "context_bytes": context_bytes, "turns": turns,
+           "max_tokens": max_tokens, "context_bytes": context_bytes, "turns": turns, "min_rate": min_rate,
            "via": via, "max_duration": max_duration,
            "per_run": max(1, int(_num("FLOP_DIRECT_MAX_PER_RUN", DEFAULT_MAX_PER_RUN))),
            "max_pending": max(1, int(_num("FLOP_DIRECT_MAX_PENDING", DEFAULT_MAX_PENDING))),
@@ -590,6 +597,47 @@ def pick_offer(rows, miner: str, model_hash):
     # CLI có thể khớp BẤT KỲ offer nào của model: định cỡ theo thời hạn NGẮN nhất, chờ theo thời hạn DÀI nhất.
     return {"model_hash": mh, "min_escrow": Decimal(esc), "max_duration": max(durs) if durs else None,
             "min_duration": min(durs) if durs else None}, ""
+
+
+# CHỌN BẬC GIÁ (nhiều lượt + --via offer + FLOP_DIRECT_MAX_FLOP): một miner công bố cùng lúc nhiều offer, đổi từng giờ — 23/12:
+# 4.9 FLOP/2 lượt, 12/9, 22/18, 10/1024. SDK lấy offer ĐẦU TIÊN có minEscrow <= escrow, mà settle trả cả escrow: có thể trả
+# 22 FLOP cho 2 lượt. Voucher = 2e-8 x G_n đã kiểm chứng (docs/testnet-vouchers), không theo escrow -> chọn bậc cho nhiều
+# voucher nhất trên mỗi FLOP (escrow + phí mở).
+VOUCHER_PER_GN = 2e-8
+TURN_BYTES_PER_TOKEN = 3.7           # đo 23/12: đề 85 KB = ~22.9k token
+RUNG_DEFAULT_CAP = 18000.0           # GFLOP/s, khi chưa biết công suất miner
+
+
+def turn_gn(tokens: float) -> float:
+    """G_n ước tính của một lượt `tokens` token (đề + trả lời), model 14B: 22.9k token -> ~890 nghìn (khớp kênh thật)."""
+    return 29.5 * tokens + 0.0004096 * tokens * tokens
+
+
+def best_rung(rows, miner: str, model_hash, *, escrow_max, fee, turns: int, turn_tokens: float, cap, timeout: float,
+              max_duration=None):
+    """Offer spot của `miner` cho nhiều voucher nhất mỗi FLOP -> {escrow Decimal, turns, duration, voucher, rate} | None.
+    `escrow_max`: mức cọc trả được. `timeout`: giây CLI được chạy (phần chờ công suất tính theo block 2 giây).
+    `max_duration`: bỏ offer dài hơn chừng này (lượt không đủ giờ chờ hết hạn kênh)."""
+    best = None
+    for row in rows or []:
+        o = row.get("offer") if isinstance(row, dict) else None
+        if not isinstance(o, dict) or o.get("forward") or not fg.same_account(o.get("miner"), miner):
+            continue
+        if model_hash and str(o.get("modelHash") or "").lower() != model_hash:
+            continue
+        esc = _flop(o.get("minEscrow"))
+        try:
+            n, dur = int(str(o.get("maxTurns"))), int(str(o.get("maxDuration")))
+        except (TypeError, ValueError):
+            continue
+        if esc is None or esc <= 0 or esc > escrow_max or n < 1 or dur <= 150 or (max_duration and dur > max_duration):
+            continue
+        blocks = max(0.0, min(dur - 150, (max(timeout, dur + MAXDUR_MARGIN_SEC) - 150) / 2))
+        v = min(min(n, turns) * turn_gn(turn_tokens), float(cap or RUNG_DEFAULT_CAP) * blocks) * VOUCHER_PER_GN
+        rate = v / (float(esc) + float(fee or 0))
+        if best is None or (rate, dur) > (best["rate"], best["duration"]):
+            best = {"escrow": esc, "turns": n, "duration": dur, "voucher": v, "rate": rate}
+    return best
 
 
 def model_size_b(slug: str):
@@ -904,8 +952,17 @@ export function patch(file) {
 }
 const log = (m) => process.stderr.write(`[turns] ${m}\n`);
 const RETRY_MS = 180_000;
+// The SDK takes the first offer that fits the escrow. Keep only offers with at least the turns the agent sized for.
+export function pickOffers(offers, pick) {
+  if (!pick) return offers;
+  const same = ({ offer: o }) => String(o.minEscrow) === String(pick.minEscrow) && Number(o.maxTurns) === pick.turns
+    && Number(o.maxDuration) === pick.duration ? 1 : 0;
+  return offers.filter(({ offer: o }) => Number(o.maxTurns) >= pick.need && Number(o.maxDuration) <= pick.duration)
+    .sort((a, b) => same(b) - same(a) || Number(b.offer.maxDuration) - Number(a.offer.maxDuration));
+}
+const readCfg = () => { try { return JSON.parse(readFileSync(new URL("./turns.json", import.meta.url), "utf8")); } catch { return {}; } };
 // Retry chain reads while the RPC socket reconnects. Nothing here signs or submits a transaction.
-export function steady(rt, { now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), callMs = 45_000 } = {}) {
+export function steady(rt, { now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), callMs = 45_000, cfg = readCfg() } = {}) {
   const retry = (name, call, again) => async (...args) => {
     const start = now();
     for (let n = 1; ; n++) {
@@ -920,7 +977,8 @@ export function steady(rt, { now = Date.now, sleep = (ms) => new Promise((r) => 
       }
     }
   };
-  const { snapshot, close } = rt;
+  const { snapshot, close, offers } = rt;
+  if (offers) rt.offers = async (identity) => pickOffers(await offers(identity), cfg.pick);
   const bounded = (id) => {
     let timer;
     const late = new Promise((_, no) => { timer = setTimeout(() => no(new Error("chain read timed out")), callMs); });
@@ -971,12 +1029,13 @@ if (process.argv[2] === "patch") patch(process.argv[3]);
 """
 
 
-def write_turns(workdir: str, prompts: list, timeout: int) -> None:
-    """Ghi turns.mjs + turns.json (đề của các lượt 2..N) cho container. Mốc giờ tính từ lúc CLI khởi động."""
+def write_turns(workdir: str, prompts: list, timeout: int, pick: dict = None) -> None:
+    """Ghi turns.mjs + turns.json (đề của các lượt 2..N, bậc offer đã chọn) cho container. Mốc giờ tính từ lúc CLI khởi động."""
     with open(os.path.join(workdir, "turns.mjs"), "w", encoding="utf-8", newline="\n") as f:
         f.write(TURNS_JS)
     with open(os.path.join(workdir, "turns.json"), "w", encoding="utf-8") as f:
-        json.dump({"prompts": prompts, "serveSec": timeout - TURNS_SETTLE_RESERVE_SEC, "settleSec": timeout - 150}, f)
+        json.dump({"prompts": prompts, "serveSec": timeout - TURNS_SETTLE_RESERVE_SEC, "settleSec": timeout - 150,
+                   "pick": pick}, f)
 
 
 def cli_command(workdir: str, env_names, name: str = None, turns: bool = False) -> tuple:
@@ -2782,6 +2841,44 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 return (own, 1, -int(st_m.get("own_ok") or 0), 0)
             return (_rank.get(h[0], 1), 1, -(h[2] or 0), -h[1])
         rr.sort(key=_order)
+    rungs = {}                                                        # miner -> bậc offer đã chọn (None = không có)
+    rung_mode = (cfg["turns"] > 1 and cfg["via"] == "offer" and cfg["max_flop"] is not None and offers_fn is not None
+                 and not _env("FLOP_DIRECT_CLI"))
+    if rung_mode:
+        # Đọc offer của mọi miner còn dùng được rồi xếp theo voucher/FLOP; ngang nhau (lệch < 5%) thì giữ thứ tự sức khoẻ.
+        room = [Decimal(str(cfg["max_flop"]))]
+        av0 = avail()
+        if av0 is not None:
+            room.append(av0)
+        if cfg["per_day"] > 0:
+            room.append(Decimal(str(limit)) - Decimal(str(ds["escrow"])))
+        left0 = combined_left()
+        if left0 is not None:
+            room.append(left0)
+        rpc0 = rpc_timeout_ms() // 1000
+        dur_max = None if deadline is None else int(deadline - clock()) - MAXDUR_MARGIN_SEC - rpc0 - IMPORT_RESERVE_SEC - 90
+        for m in rr:
+            if blocked(m):
+                continue
+            k = _mkey(m["miner"])
+            try:
+                offer_cache[k] = ("ok", offers_fn(m["miner"], m["model_hash"]))
+            except Exception as e:
+                offer_cache[k] = ("err", type(e).__name__)
+                continue
+            rungs[k] = best_rung(offer_cache[k][1], m["miner"], m["model_hash"], escrow_max=min(room), fee=fee_est or 0,
+                                 turns=cfg["turns"], turn_tokens=cfg["context_bytes"] / TURN_BYTES_PER_TOKEN + cfg["max_tokens"],
+                                 cap=mstate(m).get("cap"), timeout=cfg["timeout"] + rpc0, max_duration=dur_max)
+        top = max((r["rate"] for r in rungs.values() if r), default=0.0)
+
+        def _rate_step(m):
+            r = rungs.get(_mkey(m["miner"]))
+            return int((1 - r["rate"] / top) / 0.05) if r and top > 0 else 99
+        rr.sort(key=_rate_step)
+        if top > 0:
+            b = max((r for r in rungs.values() if r), key=lambda r: r["rate"])
+            log(f"[direct] bậc offer tốt nhất: {_flop_str(b['escrow'])} FLOP / {b['turns']} lượt / {b['duration']}s — ước "
+                f"{b['voucher']:.3f} voucher, {b['rate']:.4f} voucher/FLOP")
     dirty = False                                                     # có kết quả phiên chưa lưu xuống đĩa
 
     def save():
@@ -2833,6 +2930,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             # Escrow: cố định (FLOP_DIRECT_MAX_FLOP) hoặc theo offer miner công bố. Chế độ offer mà miner không có
             # offer -> không gọi CLI (khỏi kéo image + mở kết nối chain chỉ để nhận "no live signed offer").
             max_flop, tokens, plan = cfg["max_flop"], cfg["max_tokens"], None
+            rung = None
             offer_ok = False                               # escrow đã khớp minEscrow của offer miner KÝ: miner tự xác nhận
             rpc_s = rpc_timeout_ms() // 1000               # CLI chờ kết nối RPC chừng này TRƯỚC khi làm gì on-chain
             sess_timeout = cfg["timeout"] + rpc_s
@@ -2859,6 +2957,19 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     st.update(wait_until=now + ERROR_BACKOFF_SEC, wait_why="no offer")
                     last = ("no_offer", why)
                     continue
+                if rung_mode:
+                    # Giá đổi từng giờ: không có bậc đáng mua thì bỏ qua miner ở lượt này, không phạt nghỉ.
+                    rung = rungs.get(k)
+                    if rung is None:
+                        last = ("no_offer", f"miner {m['miner'][:8]}… không có offer <= số FLOP chi được "
+                                            f"(thấp nhất {_flop_str(info['min_escrow'])})")
+                        continue
+                    if rung["rate"] < cfg["min_rate"]:
+                        last = ("no_offer", f"offer tốt nhất {rung['rate']:.4f} voucher/FLOP < "
+                                            f"FLOP_DIRECT_MIN_VOUCHER_PER_FLOP {cfg['min_rate']:g} — chờ giá tốt hơn")
+                        break                                          # miner đã xếp theo voucher/FLOP
+                    max_flop = _flop_str(rung["escrow"])
+                    info = {**info, "min_escrow": rung["escrow"], "max_duration": rung["duration"]}
                 if info["max_duration"]:
                     sess_timeout = max(sess_timeout, int(info["max_duration"]) + MAXDUR_MARGIN_SEC + rpc_s)
                 esc = _flop_str(info["min_escrow"])
@@ -3058,7 +3169,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 n_turns = cfg["turns"]
                 ctx = cfg["context_bytes"] if prompt_i != question_i else 0
                 write_turns(work, [build_prompt(plist[(p_idx + k) % len(plist)], p_idx + k, ctx)
-                                   for k in range(1, n_turns)], int(sess_timeout))
+                                   for k in range(1, n_turns)], int(sess_timeout),
+                            pick={"minEscrow": str(int(rung["escrow"] * 10 ** 18)), "turns": rung["turns"],
+                                  "duration": rung["duration"], "need": min(rung["turns"], n_turns)} if rung else None)
             base, ks = cli_command(work, list(env_run), name=f"flop-direct-{secrets.token_hex(6)}", turns=n_turns > 1)
             cmd = base + ["--network", network, "--rpc-timeout", str(rpc_s * 1000), "--keystore", ks,
                           "--password-env", PASSWORD_ENV, "--output", "agent", "session", "run", "--miner", m["miner"], "--model", m["model"],

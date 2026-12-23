@@ -4656,3 +4656,79 @@ def test_turns_patch_inserts_one_call_or_leaves_the_file_alone(tmp_path):
     assert out.count(".steady(runtime ?? await createDirectSessionRuntime(options));") == 1
     f.write_text("khac\n", encoding="utf-8")
     assert run() != 0 and f.read_text(encoding="utf-8") == "khac\n"
+
+
+# --- chọn bậc giá offer (nhiều lượt + --via offer) ----------------------------------------------------------------
+def _rung(esc, turns, dur=1800, miner=MINER):
+    r = offer(miner=miner, min_escrow=int(esc * 10 ** 18), max_turns=turns)
+    r["offer"]["maxDuration"] = str(dur)
+    return r
+
+
+def test_turn_gn_matches_the_measured_channel():
+    assert abs(fd.turn_gn(22_900) / 889_776 - 1) < 0.03
+
+
+def test_best_rung_prefers_vouchers_per_flop():
+    kw = dict(escrow_max=fd.Decimal(23), fee=1.15, turns=40, turn_tokens=24_800, cap=20_000, timeout=2360)
+    rows = [_rung(4.9, 2), _rung(12, 9), _rung(22, 18), _rung(10, 1024)]
+    b = fd.best_rung(rows, MINER, MH, **kw)
+    assert (float(b["escrow"]), b["turns"]) == (10.0, 1024) and 0.3 < b["voucher"] < 0.8
+    assert fd.best_rung(rows[:3], MINER, MH, **kw)["turns"] == 18
+    assert fd.best_rung(rows, MINER, MH, **{**kw, "escrow_max": fd.Decimal(5)})["turns"] == 2
+    assert fd.best_rung(rows, MINER, MH, **{**kw, "escrow_max": fd.Decimal(1)}) is None
+    assert fd.best_rung([_rung(10, 64, 2400), _rung(12, 9)], MINER, MH, max_duration=1800, **kw)["turns"] == 9
+
+
+def _rung_env(monkeypatch):
+    for k, v in {"FLOP_DIRECT_TURNS": "20", "FLOP_DIRECT_MAX_FLOP": "15", "FLOP_DIRECT_MAX_PER_DAY": "90",
+                 "FLOP_DIRECT_CONTEXT_BYTES": "90000", "FLOP_DIRECT_TIMEOUT_SEC": "1700"}.items():
+        monkeypatch.setenv(k, v)
+
+
+def test_session_pays_the_best_rung_and_passes_it_to_the_container(monkeypatch):
+    _rung_env(monkeypatch)
+    got = {}
+
+    class C(CLI):
+        def __call__(self, cmd, env, timeout):
+            r = super().__call__(cmd, env, timeout)
+            if "run" in cmd and "session" in cmd:
+                got.update(json.load(open(_turns_file(self.calls[-1]), encoding="utf-8")))
+            return r
+
+    cli = C()
+    step({}, cli, offers=[_rung(4.9, 2), _rung(10, 1024), _rung(22, 18)])
+    cmd = cli.sessions()[0]["cmd"]
+    assert cmd[cmd.index("--max-flop") + 1] == "10" and cmd[-1] == "offer"
+    assert got["pick"] == {"minEscrow": str(10 ** 19), "turns": 1024, "duration": 1800, "need": 20}
+
+
+def test_poor_rungs_wait_without_penalising_the_miner(monkeypatch):
+    _rung_env(monkeypatch)
+    monkeypatch.setenv("FLOP_DIRECT_MIN_VOUCHER_PER_FLOP", "0.02")
+    cli, st = CLI(), {}
+    r = step(st, cli, offers=[_rung(4.9, 2), _rung(12, 9)])
+    assert r["outcome"] == "no_offer" and "chờ giá tốt hơn" in r["reason"] and cli.sessions() == []
+    step(st, cli, offers=[_rung(10, 1024)], now=NOW + 300)                      # lượt sau có giá tốt: mở ngay
+    assert len(cli.sessions()) == 1
+
+
+@pytest.mark.parametrize("raw", ["-1", "1", "x", "nan"])
+def test_bad_min_rate_is_a_config_error(monkeypatch, raw):
+    monkeypatch.setenv("FLOP_DIRECT_MIN_VOUCHER_PER_FLOP", raw)
+    cfg, errs = fd.config()
+    assert cfg["min_rate"] == 0 and any("MIN_VOUCHER_PER_FLOP" in e for e in errs)
+
+
+@pytest.mark.skipif(not _NODE, reason="cần node")
+def test_container_only_accepts_offers_with_the_planned_turns(tmp_path):
+    fd.write_turns(str(tmp_path), ["p2"], 1700, pick={"minEscrow": str(10 ** 19), "turns": 1024, "duration": 1800, "need": 20})
+    (tmp_path / "o.mjs").write_text("""import { steady } from "./turns.mjs";
+const o = (e, t, d) => ({ offer: { minEscrow: BigInt(e) * 10n ** 18n, maxTurns: t, maxDuration: BigInt(d) } });
+const rt = { offers: async () => [o(5, 2, 1800), o(9, 64, 1200), o(10, 1024, 1800), o(9, 64, 2400)], snapshot: 0, close: 0 };
+console.log(JSON.stringify((await steady(rt).offers()).map((x) => [Number(x.offer.maxTurns), Number(x.offer.maxDuration)])));
+""", encoding="utf-8")
+    r = subprocess.run([_NODE, str(tmp_path / "o.mjs")], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == [[1024, 1800], [64, 1200]]
