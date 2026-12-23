@@ -1,5 +1,6 @@
 """Làn agent của faucet testnet (flop_agent_claim): kiểm mạng trước khi ký, đúng chuỗi ký, giữ nonce khi chưa có
 kết quả cuối, thử bản <Bytes> đúng một lần, không gõ lặp khi bị từ chối."""
+import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 import flop_agent_claim as fac
@@ -383,9 +384,9 @@ def test_busy_tries_env_default_and_clamp(monkeypatch):
         assert fac.busy_tries() == want
 
 
-def test_burst_cadence_20s_every_20min():
-    # chủ ví 14/12: đợt 15 lần cách 20 giây, mỗi 20 phút một đợt (= 15 POST/20 phút, dưới ngưỡng Cloudflare 20–32/15–18 phút)
-    assert (fac.BUSY_TRIES_MAX, fac.BUSY_PAUSE_SEC, fac.BUSY_BURST_WAIT) == (15, 20, 1200)
+def test_burst_cadence_20_tries_20s_every_20min():
+    # chủ ví 23/12: đợt 20 lần cách 20 giây, mỗi 20 phút một đợt (sát ngưỡng Cloudflare 22 POST/18 phút)
+    assert (fac.BUSY_TRIES_MAX, fac.BUSY_PAUSE_SEC, fac.BUSY_BURST_WAIT) == (20, 20, 1200)
     assert (fac.BUSY_TRIES_MAX - 1) * fac.BUSY_PAUSE_SEC < fac.BUSY_BURST_WAIT
 
 
@@ -535,3 +536,231 @@ def test_nonce_reused_single_try_retries_in_a_minute_not_6h(monkeypatch):
     rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([r409], []))
     assert out == "nonce-reused-new-nonce:409" and rec["next_ts"] == int(NOW) + 60
     assert rec["nonce"] is None and rec["nonce_floor"] == 1797141900000
+
+
+# --- 22/12: faucet bận ~5 phút không được giữ chân bước mở phiên khi ví đã đủ FLOP ------------------------------
+
+def _claim_env(monkeypatch, have):
+    from decimal import Decimal
+
+    import agent_cron as ac
+    for k, v in {"FLOP_FAUCET_AGENT_CLAIM": "on", "FLOP_DIRECT_ENABLED": "on", "FLOP_DIRECT_NETWORK": "testnet",
+                 "FLOP_DIRECT_MAX_FLOP": "1.25", "FLOP_DIRECT_PARALLEL": "2", "FLOP_DIRECT_REFUND_RESERVE": "1.9",
+                 "FLOP_DIRECT_RPC_URL": "https://rpc.example", "FLOP_WALLET_USE_DID": "on"}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(ac, "direct_rpc_free_balance", lambda call, addr: None if have is None else Decimal(str(have)))
+    return ac
+
+
+def test_a_busy_faucet_does_not_hold_up_sessions_when_the_wallet_has_enough(monkeypatch):
+    import threading
+    ac, go, ran = _claim_env(monkeypatch, 50), threading.Event(), []
+    monkeypatch.setattr(ac, "testnet_claim_step", lambda st, k: (go.wait(5), ran.append(threading.current_thread().name)))
+    t = ac.testnet_claim_start({}, KEY)
+    assert t is not None and ran == []                       # trả về ngay, faucet còn đang chờ
+    go.set()
+    t.join(5)
+    assert ran == ["faucet-claim"]
+
+
+@pytest.mark.parametrize("have", [None, 0.3, 5.39])
+def test_a_low_or_unknown_balance_still_claims_first(monkeypatch, have):
+    ac, ran = _claim_env(monkeypatch, have), []
+    monkeypatch.setattr(ac, "testnet_claim_step", lambda st, k: ran.append(1))
+    assert ac.testnet_claim_start({}, KEY) is None and ran == [1]
+
+
+def test_no_balance_read_when_the_claim_is_not_due_or_off(monkeypatch):
+    ac, asked = _claim_env(monkeypatch, 50), []
+    monkeypatch.setattr(ac, "_claim_can_wait", lambda k: asked.append(1) or True)
+    assert ac.testnet_claim_start({fac.KEY: {"next_ts": 9_999_999_999}}, KEY) is None and asked == []
+    monkeypatch.setenv("FLOP_FAUCET_AGENT_CLAIM", "off")
+    assert ac.testnet_claim_start({}, KEY) is None and asked == []
+
+
+def test_state_writes_from_two_threads_do_not_lose_keys(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import agent_cron as ac
+    monkeypatch.setattr(ac, "STATE_FILE", str(tmp_path / "state.json"))
+    with ThreadPoolExecutor(4) as ex:
+        list(ex.map(lambda i: ac.save_state({f"k{i}": i}), range(60)))
+    assert ac.load_state() == {f"k{i}": i for i in range(60)}
+
+
+def test_main_waits_for_the_claim_before_saving_to_kv():
+    import inspect
+
+    import agent_cron as ac
+    src = inspect.getsource(ac.main)
+    assert src.index("testnet_claim_start(") < src.index("direct_session_step(") < src.index("_claim_thread.join()") \
+        < src.index("persist_durable_to_kv(")
+
+
+# --- 502 khi hỏi biên nhận: hỏng thật (faucet nói transfer_failed) hay chưa rõ (SDK chính thức phân biệt, 23/12) ---
+
+def _poll_once(rec, answer, now=NOW, sent=None, post=(), logs=None):
+    return fac.run_step(rec, KEY, ADDR, now, _get(ACHAIN), _post(list(post), [] if sent is None else sent),
+                        http_get_receipt=_rcpt([answer], []), log=(logs if logs is not None else []).append)
+
+
+def test_502_without_a_reason_keeps_the_receipt_and_the_nonce():
+    for data in (None, {}, {"error": "Bad gateway"}, {"reason": "indexer_unavailable"}):
+        logs, nonce = [], str(int(NOW * 1000) - 60000)
+        rec, out, alert = _poll_once({"nonce": nonce, "receipt": "rcpt-SECRET"}, (502, data, None), logs=logs)
+        assert out == "async-poll-retry:502" and alert is None
+        assert rec["receipt"] == "rcpt-SECRET" and rec["nonce"] == nonce and rec["next_ts"] == int(NOW) + 300
+        assert any("chưa rõ (502" in m for m in logs)
+
+
+def test_transfer_failed_is_final_wherever_the_faucet_puts_it():
+    for st, data in ((502, {"status": "failed", "reason": "transfer_failed"}), (503, {"reason": "transfer_failed"}),
+                     (200, {"status": "transfer_failed"}), (502, {"reason": "transfer_preparation_failed"})):
+        logs = []
+        rec, out, _ = _poll_once({"nonce": str(int(NOW * 1000) - 60000), "receipt": "r"}, (st, data, None), logs=logs)
+        why = fac.failure_reason(data)
+        assert out == f"refused:{st}:{why}" and rec["nonce"] is None and "receipt" not in rec
+        assert rec["next_ts"] == int(NOW) + 900 and any(why in m for m in logs)
+
+
+def test_unclear_receipt_is_dropped_after_a_limit_and_the_same_nonce_is_resent():
+    nonce, sent = str(int(NOW * 1000) - 60000), []
+    rec, _, _ = _poll_once({"nonce": nonce, "receipt": "r"}, (502, None, None))
+    rec, out, _ = _poll_once(rec, (502, None, None), now=NOW + fac.UNCLEAR_MAX - 1, sent=sent)
+    assert out == "async-poll-retry:502" and sent == []
+    ok = (200, {"success": True, "amount": 10, "txHash": "0x1"}, None)
+    rec, out, _ = _poll_once(rec, (502, None, None), now=NOW + fac.UNCLEAR_MAX + 299, sent=sent, post=[ok])
+    assert out == "claimed" and sent[0][1]["nonce"] == nonce and "receipt" not in rec and "unclear_ts" not in rec
+
+
+def test_a_clear_answer_restarts_the_unclear_clock():
+    nonce = str(int(NOW * 1000) - 60000)
+    rec, _, _ = _poll_once({"nonce": nonce, "receipt": "r"}, (502, None, None))
+    rec, _, _ = _poll_once(rec, (202, {"status": "pending"}, None), now=NOW + 600)
+    rec, out, _ = _poll_once(rec, (502, None, None), now=NOW + fac.UNCLEAR_MAX + 60)
+    assert out == "async-poll-retry:502" and rec["receipt"] == "r"
+    acc = (202, {"status": "pending", "receipt": "new"}, None)                # biên nhận mới: đồng hồ cũ không tính
+    rec, out, _ = fac.run_step({"unclear_ts": 1}, KEY, ADDR, NOW, _get(ACHAIN), _post([acc], []),
+                               http_get_receipt=_rcpt([], []))
+    assert out == "async-accepted" and "unclear_ts" not in rec
+
+
+def test_resent_nonce_answered_transfer_failed_is_final():
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([(502, {"reason": "transfer_failed"}, None)], []))
+    assert out == "refused:502:transfer_failed" and rec["nonce"] is None and rec["next_ts"] == int(NOW) + 900
+
+
+def test_answer_note_hides_the_receipt_and_stays_on_one_line():
+    note = fac.answer_note({"reason": "x", "error": "receipt rcpt-SECRET\nnot found " + "y" * 300}, "rcpt-SECRET")
+    assert "SECRET" not in note and "\n" not in note and len(note) <= 120
+    assert fac.answer_note(None) == fac.answer_note({}) == "không kèm lý do"
+
+
+# --- Nhịp gửi khi bận: 20 giây, hẹn trên 60 giây thì chờ đúng hẹn (chủ ví 23/12) ---
+
+def _busy(wait_body=None, header=None, queue="busy"):
+    body = {"reason": "faucet_busy", "queue": queue}
+    if wait_body is not None:
+        body["retryAfterSeconds"] = wait_body
+    return (503, body, {"Retry-After": header} if header is not None else None)
+
+
+def test_busy_pause_is_20s_unless_the_faucet_asks_for_over_a_minute():
+    assert [fac.busy_pause(w)[0] for w in (None, 0, 1, 21, 36, 60)] == [20] * 6 and fac.busy_pause(90)[0] == 90
+    assert "hẹn 1s" in fac.busy_pause(1)[1] and "không hẹn" in fac.busy_pause(None)[1]
+
+
+def test_burst_keeps_its_pace_and_logs_what_the_faucet_asked(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", "15")
+    slept, logs, sent = [], [], []
+    ans = [_busy(28), _busy(header="33"), _busy(1), _busy(), _busy(queue="full", wait_body=45),
+           (503, {"reason": "indexer_unavailable", "retryAfterSeconds": 40}, None),
+           (200, {"success": True, "amount": 10, "txHash": "0x1"}, None)]
+    _, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post(ans, sent), sleep=slept.append, log=logs.append)
+    assert out == "claimed" and slept == [20] * 6 and len(sent) == 7
+    assert "chờ 20s (faucet hẹn 28s)" in logs[0] and "không hẹn" in logs[3]
+
+
+def test_long_wait_ends_the_burst_and_is_honoured_next_time(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", "15")
+    slept, sent = [], []
+    rec, _, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([_busy(30), _busy(3000)], sent),
+                             sleep=slept.append, log=lambda m: None)
+    assert slept == [20] and len(sent) == 2 and rec["next_ts"] == int(NOW) + 3020
+    w, t0 = fac.claim_window("14-4"), 1_797_984_000 + 14 * 60                # 14 phút sau đầu chu kỳ: khung còn 10 phút
+    slept, sent = [], []
+    rec, _, _ = fac.run_step({}, KEY, ADDR, t0, _get(), _post([_busy(240)] * 15, sent), window=w,
+                             sleep=slept.append, log=lambda m: None)
+    assert slept == [240] * (len(sent) - 1) and 1 < len(sent) < 4 and rec["next_ts"] >= t0 + sum(slept) + 240
+
+
+# --- Canh lúc faucet mở rồi mới gửi (chủ ví 23/12) ---
+
+def _lim(accepting=True, indexer=True, held=False, status="open"):
+    agent = dict(LIMITS["faucet"]["agent"], queue={"waiting": 9, "capacity": 2800, "accepting": accepting})
+    return {"faucet": {"status": status, "agent": agent}, "claimService": {"indexerReady": indexer}, "signingHeld": held}
+
+
+def _get_seq(lims):
+    """/limits trả lần lượt từng phần tử (phần tử cuối lặp lại); phần tử là Exception thì ném ra."""
+    seq = list(lims)
+
+    def g(url):
+        if url.endswith("/chain"):
+            return 200, CHAIN
+        x = seq.pop(0) if len(seq) > 1 else seq[0]
+        if isinstance(x, Exception):
+            raise x
+        return x if isinstance(x, tuple) else (200, x)
+    return g
+
+
+def test_closed_reason_matches_the_faucet_page():
+    assert fac.closed_reason(_lim()) == ""
+    assert "hàng đợi" in fac.closed_reason(_lim(accepting=False)) and "khối" in fac.closed_reason(_lim(indexer=False))
+    assert "ký" in fac.closed_reason(_lim(held=True)) and "low_balance" in fac.closed_reason(_lim(status="low_balance"))
+    for unknown in (None, [], {}, {"faucet": None}, LIMITS, {"faucet": {"agent": {"queue": "x"}}, "claimService": 1}):
+        assert fac.closed_reason(unknown) == ""                     # thiếu dữ liệu: cứ gửi như cũ
+
+
+def test_burst_waits_for_the_queue_to_open_before_every_send(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", "20")
+    shut, op = _lim(accepting=False), _lim()
+    slept, sent, logs = [], [], []
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get_seq([op, shut, shut, op, shut, _lim(held=True), op]),
+                               _post([_busy(31), (200, {"success": True, "txHash": "0x1", "amount": "10"}, None)], sent),
+                               sleep=slept.append, log=logs.append)
+    assert out == "claimed" and len(sent) == 2 and slept == [10, 10, 20, 10, 10]
+    assert sent[0][1]["nonce"] == sent[1][1]["nonce"] and "[1/20]" in "".join(logs)   # lần hỏi không tính là lần gửi
+    assert sum("đang đóng" in m for m in logs) == 3 and sum("mở lại" in m for m in logs) == 2
+
+
+def test_closed_for_the_whole_window_sends_nothing_and_keeps_the_nonce(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", "20")
+    w, t0 = fac.claim_window("14-4"), 1_797_984_000 + 17 * 60
+    for old in (None, str((t0 - 1200) * 1000)):
+        slept, sent = [], []
+        rec, out, alert = fac.run_step({"nonce": old} if old else {}, KEY, ADDR, t0, _get_seq([_lim(accepting=False)]),
+                                       _post([], sent), window=w, sleep=slept.append, log=lambda m: None)
+        assert out == "queue-closed" and sent == [] and alert is None and rec.get("nonce") == old
+        assert rec["next_ts"] == t0 - 3 * 60 + 1200 and fac.in_window(t0 + sum(slept), w)
+    slept = []                                                     # không khung: không chờ quá một đợt
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get_seq([_lim(accepting=False)]), _post([], []), sleep=slept.append,
+                               log=lambda m: None)
+    assert out == "queue-closed" and sum(slept) < fac.BUSY_BURST_WAIT and rec["next_ts"] == int(NOW) + fac.BUSY_BURST_WAIT
+
+
+def test_unreadable_limits_do_not_block_sending(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", "20")
+    for bad in (OSError("x"), (503, None), (429, None)):
+        sent = []
+        _, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get_seq([_lim(), bad]), sleep=lambda s: 1 / 0, log=lambda m: None,
+                                 http_post=_post([(200, {"success": True, "txHash": "0x1"}, None)], sent))
+        assert out == "claimed" and len(sent) == 1
+
+
+def test_single_send_mode_does_not_watch_the_queue(monkeypatch):
+    monkeypatch.delenv("FLOP_FAUCET_BUSY_TRIES", raising=False)
+    calls, sent = [], []
+    fac.run_step({}, KEY, ADDR, NOW, _get(limits=_lim(accepting=False), calls=calls), _post([_busy(30)], sent), sleep=lambda s: 1 / 0)
+    assert len(sent) == 1 and sum(u.endswith("/limits") for u in calls) == 1

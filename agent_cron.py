@@ -6,6 +6,7 @@ import json
 import base64
 import hashlib
 import random
+import threading
 import unicodedata
 from urllib.parse import quote
 import requests
@@ -799,9 +800,17 @@ def state_file_status() -> str:
         return "corrupt"
 
 
+_STATE_LOCK = threading.RLock()        # xin faucet chạy song song với phiên: đọc-gộp-ghi không được chen nhau
+
+
 def save_state(state: dict) -> None:
     """Ghi state kiểu MERGE: gộp với nội dung cũ thay vì ghi đè, để các khóa
     độc lập (last_seq cursor, last_telemetry, last_manifest) không xoá lẫn nhau."""
+    with _STATE_LOCK:
+        _save_state_merge(state)
+
+
+def _save_state_merge(state: dict) -> None:
     try:
         merged = load_state()
         merged.update(state)
@@ -3834,6 +3843,52 @@ def testnet_claim_step(state: dict, private_key, now: float = None) -> str:
 FAUCET_WAIT_MAX = 2 * 86400            # chu kỳ faucet thật = 24h; hẹn xa hơn 2 ngày là rác
 
 
+def _claim_can_wait(private_key) -> bool:
+    """Ví đã đủ FLOP cho mọi phiên của lượt (số phiên song song × trần cọc + phần chừa hoàn cọc) -> không cần chờ faucet.
+    Không đọc được số dư, hoặc chưa đặt trần -> False: xin faucet TRƯỚC như cũ."""
+    try:
+        import flop_direct
+        import flop_gateway
+        if not flop_direct.enabled():
+            return False
+        cap = _env_float("FLOP_DIRECT_MAX_FLOP", 0.0)
+        if cap <= 0:
+            return False
+        import token_manager as _tm
+        url = direct_rpc_url(direct_network(_tm.testnet_enabled()))
+        wk = flop_gateway.wallet_key(private_key)
+        if not url or wk is None:
+            return False
+
+        def call(method, params):
+            r = _rpc_post_retry_429(url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, 10)
+            r.raise_for_status()
+            return r.json().get("result")
+        have = direct_rpc_free_balance(call, flop_gateway.wallet_address(wk))
+        need = max(1.0, _env_float("FLOP_DIRECT_PARALLEL", 1.0)) * cap + max(0.0, _env_float("FLOP_DIRECT_REFUND_RESERVE", 0.0))
+        return have is not None and float(have) >= need + 1.0
+    except Exception as e:
+        print(f"[claim] không đọc được số dư ({type(e).__name__}) — xin faucet trước khi mở phiên")
+        return False
+
+
+def testnet_claim_start(state: dict, private_key):
+    """Xin faucet. Faucet bận thì một đợt gửi kéo dài ~5 phút: ví đã đủ FLOP -> chạy đợt đó ở luồng phụ trong lúc mở
+    phiên và trả Thread (caller phải join trước khi lưu KV); ví thiếu -> chạy ngay tại chỗ như cũ và trả None."""
+    import flop_agent_claim as fac
+    if not fac.enabled():
+        return None
+    rec = state.get(fac.KEY)
+    due = time.time() >= int((rec if isinstance(rec, dict) else {}).get("next_ts") or 0)
+    if not due or not _claim_can_wait(private_key):
+        testnet_claim_step(state, private_key)
+        return None
+    print("[claim] ví đã đủ FLOP cho lượt này — xin faucet song song với mở phiên")
+    t = threading.Thread(target=testnet_claim_step, args=(state, private_key), name="faucet-claim")
+    t.start()
+    return t
+
+
 def _faucet_retry_after(header, body: dict, text: bool = False):
     """Như _faucet_retry_after_raw nhưng KẸP về [0, FAUCET_WAIT_MAX] và không bao giờ ném lỗi:
     "thử lại sau 999999 phút" hay số khổng lồ trước đây hoặc làm OverflowError, hoặc hẹn lượt
@@ -4865,10 +4920,19 @@ EXPLORER_RETRY_PAUSE = 1.5
 # lại escrow hết thời gian. Hỏng HẲN một lần (hết lượt thử) thì các lời gọi sau tới cùng host trong EXPLORER_DOWN_SEC
 # trả lỗi NGAY, cùng dạng (Response 503 / ném lỗi mạng). Mỗi lượt là một tiến trình mới: lượt sau thử lại bình thường.
 EXPLORER_DOWN_SEC = 600
-_EXPLORER_DOWN = {}
+# 22/12: 5xx của explorer thường chỉ vài giây. Coi là sập 600 s thì vòng thử lại của flop_direct (12 lần x 5 s mỗi miner)
+# toàn nhận lỗi không qua mạng: mất ~2 phút rồi bỏ đọc 58-148 miner còn lại (9/16 lượt). 5xx: nghỉ ngắn rồi gọi thật lại;
+# lỗi mạng / timeout (mỗi lần chờ tới 15 s) giữ EXPLORER_DOWN_SEC.
+EXPLORER_5XX_DOWN_SEC = 30
+# 22/12: mailbox session-offers trả 503 chập chờn (~42% lần gọi, lỗi trong ~0,5 s, thử lại 2 lần là được) chứ không sập hẳn.
+# Một lần đọc hỏng đủ 3 lượt thử mà coi là sập 10 phút thì MỌI miner sau đó bị báo lỗi không qua mạng, agent phải xin offer
+# thẳng từ miner (~80% bị từ chối). Mailbox: phải hỏng hẳn MAILBOX_DOWN_AFTER lần đọc liên tiếp, và chỉ nghỉ MAILBOX_DOWN_SEC.
+MAILBOX_DOWN_SEC = 60
+MAILBOX_DOWN_AFTER = 2
+_EXPLORER_DOWN = {}                      # host -> (nghỉ tới lúc, loại lỗi, số lần đọc hỏng hẳn liên tiếp)
 
 
-def _explorer_get(url, **kw):
+def _explorer_get(url, down_sec=None, down_after=1, **kw):
     """requests.get cho explorer, thử lại tối đa EXPLORER_TRIES lần khi 5xx / timeout / lỗi kết nối. Trả Response
     cuối (caller vẫn tự raise_for_status / xử lý 404); hết lượt mà chỉ có lỗi mạng thì ném lỗi đó."""
     kw.setdefault("headers", {"User-Agent": UA})
@@ -4895,7 +4959,11 @@ def _explorer_get(url, **kw):
             last = r
         if i < EXPLORER_TRIES - 1 and EXPLORER_RETRY_PAUSE > 0:
             time.sleep(EXPLORER_RETRY_PAUSE * (i + 1))
-    _EXPLORER_DOWN[host] = (time.time() + EXPLORER_DOWN_SEC, "exc" if isinstance(last, Exception) else "5xx")
+    fails = (down[2] if down and len(down) > 2 else 0) + 1
+    if down_sec is None:
+        down_sec = EXPLORER_DOWN_SEC if isinstance(last, Exception) else EXPLORER_5XX_DOWN_SEC
+    until = time.time() + down_sec if fails >= down_after else 0
+    _EXPLORER_DOWN[host] = (until, "exc" if isinstance(last, Exception) else "5xx", fails)
     if isinstance(last, Exception):
         raise last
     return last
@@ -5949,7 +6017,8 @@ def direct_session_step(state: dict, private_key, now: int) -> str:
             block = head_block()
             params = {"miner": miner, "limit": "100", **({"model": model_hash} if model_hash else {}),
                       **({"minExpiry": str(block + 1)} if block is not None else {})}
-            r = _explorer_get(f"{offer_feed}/api/session-offers", params=params, headers={"User-Agent": UA}, timeout=15)
+            r = _explorer_get(f"{offer_feed}/api/session-offers", params=params, headers={"User-Agent": UA}, timeout=15,
+                              down_sec=MAILBOX_DOWN_SEC, down_after=MAILBOX_DOWN_AFTER)
             r.raise_for_status()
             d = r.json()
             rows = d.get("data") if isinstance(d, dict) and isinstance(d.get("data"), list) else []
@@ -6273,13 +6342,17 @@ def direct_network(testnet: bool) -> str:
 # 1800 -> 2100) cần lượt dài thêm chừng ấy -> trần 2700 s; + dựng môi trường/lưu cache vẫn dưới timeout-minutes 55 của
 # job. Đổi lại lượt có phiên kéo dài tới ~45 phút; cancel-in-progress=false nên không lượt nào bị huỷ giữa chừng, chỉ
 # các lượt đang chờ bị gộp.
-DIRECT_BUDGET_MAX_SEC = 2700.0
+# 21/12: phiên 5 lượt với miner suất mỗi kênh ~6300-7500 G_n/khối cần ~2600 s (FLOP_DIRECT_TIMEOUT_SEC 2600) -> trần
+# 3000 s (50 phút); timeout-minutes của job nâng 55 -> 65 cho vừa.
+# 22/12: nhiều miner bị bỏ vì lượt chỉ còn thiếu vài chục tới vài trăm giây cho trọn 5 lượt -> trần 3400 s;
+# timeout-minutes 65 -> 72 để giữ nguyên biên ~15 phút.
+DIRECT_BUDGET_MAX_SEC = 3400.0
 
 
 def direct_deadline() -> float:
     """Hạn của bước MUA TRỰC TIẾP (giây epoch). Phiên phải sống tới khi miner settle (thường 15-25 phút), nên không vừa
     ngân sách chung 900 s; sau bước này chỉ còn việc nhẹ (radar, telemetry, sao lưu KV). Mặc định 1020 s, trần
-    DIRECT_BUDGET_MAX_SEC: job có timeout-minutes 55 và còn các bước dựng môi trường/lưu cache ngoài Python."""
+    DIRECT_BUDGET_MAX_SEC: job có timeout-minutes 72 và còn các bước dựng môi trường/lưu cache ngoài Python."""
     if _RUN_STARTED is None:
         return float("inf")
     return _RUN_STARTED + max(60.0, min(DIRECT_BUDGET_MAX_SEC, _env_float("FLOP_DIRECT_RUN_BUDGET_SEC", 1020)))
@@ -6720,7 +6793,7 @@ def main():
         print(f"[sim-credit] bỏ qua ({str(e)[:80]})")
 
     faucet_status = faucet_step(state, private_key, did)
-    testnet_claim_step(state, private_key)
+    _claim_thread = testnet_claim_start(state, private_key)
 
     # 3a9) (Tùy chọn, GATED) MUA PHIÊN INFERENCE từ thợ đào FLOP — đường "spend-to-earn" theo
     #      bản nháp FLOP (post session request -> PoUI -> settle). Testnet: đường gateway.
@@ -6912,6 +6985,8 @@ def main():
     #       Mặc định TẮT (FLOP_DIRECT_ENABLED). Độc lập với đường gateway ở trên.
     direct_status = direct_session_step(state, private_key, now)
     direct_watchdog_step(state, now)
+    if _claim_thread is not None:
+        _claim_thread.join()                     # kết quả xin faucet phải có trong state trước khi lưu KV cuối lượt
 
     # 3a9b) Bộ canh CHI THẬT (chỉ testnet): N run liền không có phiên spent_onchain -> Telegram.
     #       Đường chi thật dựng trên giả định API chưa công bố; im lặng = mất các ngày đầu.

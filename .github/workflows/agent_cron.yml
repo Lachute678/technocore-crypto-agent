@@ -34,9 +34,9 @@ jobs:
     # `lockfiles` trong CI kiểm sẵn trên 26.04 để đổi có chủ đích khi muốn.
     runs-on: ubuntu-24.04
     # Run thường ~1–2 phút; lượt có phiên MUA TRỰC TIẾP chờ miner settle tới FLOP_DIRECT_RUN_BUDGET_SEC
-    # (trần 2700 s = 45 phút, xem DIRECT_BUDGET_MAX_SEC trong agent_cron.py). Mặc định GitHub là 6 GIỜ: một
-    # run treo sẽ giữ hàng đợi `concurrency`. 55 phút đủ cho 45 phút + dựng môi trường/lưu cache.
-    timeout-minutes: 55
+    # (trần 3400 s ≈ 57 phút, xem DIRECT_BUDGET_MAX_SEC trong agent_cron.py). Mặc định GitHub là 6 GIỜ: một
+    # run treo sẽ giữ hàng đợi `concurrency`. 72 phút đủ cho 57 phút + dựng môi trường/lưu cache + biên.
+    timeout-minutes: 72
     env:
       # Có deploy key của lõi private không (fork không có secret này -> false). Secret không dùng trực tiếp trong `if:`.
       HAS_CORE: ${{ secrets.CORE_DEPLOY_KEY != '' }}
@@ -88,6 +88,16 @@ jobs:
           restore-keys: |
             technocore-state-
 
+      # Danh sách miner TỰ ĐỘNG (workflow miner-autolist, mỗi ngày). Chỉ dùng khi FLOP_DIRECT_AUTO_MINERS=on; thiếu cache
+      # -> agent chạy với FLOP_DIRECT_MINERS như cũ.
+      - name: Restore miner autolist
+        if: vars.FLOP_DIRECT_AUTO_MINERS == 'on'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0 (pinned, Node 24)
+        with:
+          path: miner_autolist.json
+          key: miner-autolist-none-${{ github.run_id }}
+          restore-keys: miner-autolist-
+
       # Tự kiểm KÊNH CẢNH BÁO — chạy MỌI run. Vì sao cần: hai bước alert bên dưới chỉ chạy
       # `if: failure()`, nên một secret thiếu/sai nằm im cho tới ĐÚNG lúc cần nó nhất (thực tế
       # đã im suốt 200 run vì thiếu TELEGRAM_CHAT_ID). Gọi getMe — API chỉ ĐỌC, không gửi tin,
@@ -131,6 +141,8 @@ jobs:
           # commit và job review không chia 60 request/giờ chung IP runner.
           GITHUB_TOKEN: ${{ github.token }}
           STATE_FILE: state.json
+          # Ghi log ngay từng dòng: có giờ thật của mỗi bước, và run bị GitHub cắt giữa chừng không mất phần log cuối.
+          PYTHONUNBUFFERED: "1"
           # Actions là runner DUY NHẤT (chạy chính mỗi 5'). Để 'backup' nếu sau này thêm
           # runner thứ 2 làm chính (xem cơ chế heartbeat trong agent_cron.py): khi đó Actions
           # tự ĐỨNG IM lúc runner chính còn sống, chỉ gánh khi chính sập.
@@ -427,6 +439,7 @@ jobs:
           # kẹp dưới FLOP_DIRECT_ESCROW_CAP (mặc định 100, trần cứng 200) và phần trần ngày còn lại.
           # Đặt số -> escrow cố định.
           FLOP_DIRECT_MAX_FLOP: ${{ vars.FLOP_DIRECT_MAX_FLOP }}
+          FLOP_DIRECT_ESCROW_FROM_OFFER: ${{ vars.FLOP_DIRECT_ESCROW_FROM_OFFER }}
           FLOP_DIRECT_ESCROW_CAP: ${{ vars.FLOP_DIRECT_ESCROW_CAP }}
           # Offer quá đắt: minEscrow > MAX_OVERPAY lần chi phí việc ước lượng (mặc định 3; 0 = tắt) VÀ dư >=
           # OVERPAY_MIN_FLOP (mặc định 1) -> không mua của miner đó (escrow là chi phí, settle hợp tác trả hết).
@@ -452,6 +465,14 @@ jobs:
           FLOP_DIRECT_TURNS: ${{ vars.FLOP_DIRECT_TURNS }}
           FLOP_DIRECT_MIN_VOUCHER_PER_FLOP: ${{ vars.FLOP_DIRECT_MIN_VOUCHER_PER_FLOP }}
           FLOP_DIRECT_MIN_ESCROW: ${{ vars.FLOP_DIRECT_MIN_ESCROW }}
+          FLOP_DIRECT_PREPARE_CLOSE_SEC: ${{ vars.FLOP_DIRECT_PREPARE_CLOSE_SEC }}
+          FLOP_DIRECT_SALVAGE: ${{ vars.FLOP_DIRECT_SALVAGE }}
+          FLOP_DIRECT_FAST_TURNS: ${{ vars.FLOP_DIRECT_FAST_TURNS }}
+          FLOP_DIRECT_GATEWAY_URL: ${{ vars.FLOP_DIRECT_GATEWAY_URL }}
+          # Ngữ cảnh nối liền giữa các lượt (lõi private): on/off, token trả lời mỗi lượt.
+          FLOP_DIRECT_TURN_HISTORY: ${{ vars.FLOP_DIRECT_TURN_HISTORY }}
+          FLOP_DIRECT_LONG_ONE_TURN: ${{ vars.FLOP_DIRECT_LONG_ONE_TURN }}
+          FLOP_DIRECT_HISTORY_TOKENS: ${{ vars.FLOP_DIRECT_HISTORY_TOKENS }}
           FLOP_DIRECT_BREAKER_RESET: ${{ vars.FLOP_DIRECT_BREAKER_RESET }}
           FLOP_DIRECT_MAX_PER_DAY: ${{ vars.FLOP_DIRECT_MAX_PER_DAY }}
           # Trải đều trần ngày (mặc định bật): đến giờ h UTC chỉ cam kết tới trần × (h+1)/WINDOW_H (mặc định 20),
@@ -491,9 +512,14 @@ jobs:
           FLOP_DIRECT_MAX_DURATION_SEC: ${{ vars.FLOP_DIRECT_MAX_DURATION_SEC }}
           # RPC đọc nonce ví (gỡ sớm khoản giữ "không rõ kết quả"); trống = testnet.flop.network trên testnet.
           FLOP_DIRECT_RPC_URL: ${{ vars.FLOP_DIRECT_RPC_URL }}
+          # Tự lấy lại cọc kênh hỏng: off = tắt (cọc nằm lại trên chain); trống/on = bật.
+          FLOP_DIRECT_RECOVER: ${{ vars.FLOP_DIRECT_RECOVER }}
           FLOP_DIRECT_RECOVER_FORCE: ${{ vars.FLOP_DIRECT_RECOVER_FORCE }}
           FLOP_DIRECT_PREFER_MINERS: ${{ vars.FLOP_DIRECT_PREFER_MINERS }}
           FLOP_DIRECT_SLOTS_MIN_FREE: ${{ vars.FLOP_DIRECT_SLOTS_MIN_FREE }}
+          FLOP_DIRECT_SLOT_WATCH_SEC: ${{ vars.FLOP_DIRECT_SLOT_WATCH_SEC }}
+          FLOP_DIRECT_AUTO_MINERS: ${{ vars.FLOP_DIRECT_AUTO_MINERS }}
+          FLOP_DIRECT_AUTO_TOTAL: ${{ vars.FLOP_DIRECT_AUTO_TOTAL }}
           FLOP_DIRECT_CAPFULL_PAUSE_SEC: ${{ vars.FLOP_DIRECT_CAPFULL_PAUSE_SEC }}
           FLOP_DIRECT_GATE: ${{ vars.FLOP_DIRECT_GATE }}
           FLOP_DIRECT_GATE_N: ${{ vars.FLOP_DIRECT_GATE_N }}
@@ -544,7 +570,7 @@ jobs:
           FLOP_FAUCET_AGENT_CLAIM: ${{ vars.FLOP_FAUCET_AGENT_CLAIM }}
           FLOP_FAUCET_TESTNET_URL: ${{ vars.FLOP_FAUCET_TESTNET_URL }}
           FLOP_FAUCET_TESTNET_GENESIS: ${{ vars.FLOP_FAUCET_TESTNET_GENESIS }}
-          # Faucet bận: số lần gửi trong một lượt (trống = 1; 15 = giống máy nhà: 15 x 20s rồi nghỉ ~20 phút).
+          # Faucet bận: số lần gửi trong một lượt (trống = 1; 20 = giống máy nhà: 20 x 20s, mỗi 20 phút một đợt).
           FLOP_FAUCET_BUSY_TRIES: ${{ vars.FLOP_FAUCET_BUSY_TRIES }}
           FLOP_FAUCET_CLAIM_WINDOW: ${{ vars.FLOP_FAUCET_CLAIM_WINDOW }}
           # Nội dung AI tuỳ chọn (mặc định TẮT). Trước đây code đọc các biến này nhưng workflow
