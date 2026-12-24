@@ -385,7 +385,7 @@ def test_busy_tries_env_default_and_clamp(monkeypatch):
 
 
 def test_burst_cadence_20_tries_20s_every_20min():
-    # chủ ví 23/12: đợt 20 lần cách 20 giây, mỗi 20 phút một đợt (sát ngưỡng Cloudflare 22 POST/18 phút)
+    # chủ ví 23/12: đợt 20 lần, không hẹn thì cách 20 giây, mỗi 20 phút một đợt (sát ngưỡng Cloudflare 22 POST/18 phút)
     assert (fac.BUSY_TRIES_MAX, fac.BUSY_PAUSE_SEC, fac.BUSY_BURST_WAIT) == (20, 20, 1200)
     assert (fac.BUSY_TRIES_MAX - 1) * fac.BUSY_PAUSE_SEC < fac.BUSY_BURST_WAIT
 
@@ -656,7 +656,7 @@ def test_answer_note_hides_the_receipt_and_stays_on_one_line():
     assert fac.answer_note(None) == fac.answer_note({}) == "không kèm lý do"
 
 
-# --- Nhịp gửi khi bận: 20 giây, hẹn trên 60 giây thì chờ đúng hẹn (chủ ví 23/12) ---
+# --- Nhịp gửi khi bận: chờ đúng số giây faucet hẹn, tối thiểu 20 (chủ ví 23/12) ---
 
 def _busy(wait_body=None, header=None, queue="busy"):
     body = {"reason": "faucet_busy", "queue": queue}
@@ -665,20 +665,20 @@ def _busy(wait_body=None, header=None, queue="busy"):
     return (503, body, {"Retry-After": header} if header is not None else None)
 
 
-def test_busy_pause_is_20s_unless_the_faucet_asks_for_over_a_minute():
-    assert [fac.busy_pause(w)[0] for w in (None, 0, 1, 21, 36, 60)] == [20] * 6 and fac.busy_pause(90)[0] == 90
+def test_busy_pause_is_never_shorter_than_the_faucet_asks():
+    assert [fac.busy_pause(w)[0] for w in (None, 0, 1, 20, 21, 36, 60, 90)] == [20, 20, 20, 20, 21, 36, 60, 90]
     assert "hẹn 1s" in fac.busy_pause(1)[1] and "không hẹn" in fac.busy_pause(None)[1]
 
 
-def test_burst_keeps_its_pace_and_logs_what_the_faucet_asked(monkeypatch):
+def test_burst_waits_what_the_faucet_asks(monkeypatch):
     monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", "15")
     slept, logs, sent = [], [], []
     ans = [_busy(28), _busy(header="33"), _busy(1), _busy(), _busy(queue="full", wait_body=45),
            (503, {"reason": "indexer_unavailable", "retryAfterSeconds": 40}, None),
            (200, {"success": True, "amount": 10, "txHash": "0x1"}, None)]
     _, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post(ans, sent), sleep=slept.append, log=logs.append)
-    assert out == "claimed" and slept == [20] * 6 and len(sent) == 7
-    assert "chờ 20s (faucet hẹn 28s)" in logs[0] and "không hẹn" in logs[3]
+    assert out == "claimed" and slept == [28, 33, 20, 20, 45, 40] and len(sent) == 7
+    assert "chờ 28s (faucet hẹn 28s)" in logs[0] and "không hẹn" in logs[3]
 
 
 def test_long_wait_ends_the_burst_and_is_honoured_next_time(monkeypatch):
@@ -686,7 +686,7 @@ def test_long_wait_ends_the_burst_and_is_honoured_next_time(monkeypatch):
     slept, sent = [], []
     rec, _, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([_busy(30), _busy(3000)], sent),
                              sleep=slept.append, log=lambda m: None)
-    assert slept == [20] and len(sent) == 2 and rec["next_ts"] == int(NOW) + 3020
+    assert slept == [30] and len(sent) == 2 and rec["next_ts"] == int(NOW) + 3030
     w, t0 = fac.claim_window("14-4"), 1_797_984_000 + 14 * 60                # 14 phút sau đầu chu kỳ: khung còn 10 phút
     slept, sent = [], []
     rec, _, _ = fac.run_step({}, KEY, ADDR, t0, _get(), _post([_busy(240)] * 15, sent), window=w,
@@ -730,7 +730,7 @@ def test_burst_waits_for_the_queue_to_open_before_every_send(monkeypatch):
     rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get_seq([op, shut, shut, op, shut, _lim(held=True), op]),
                                _post([_busy(31), (200, {"success": True, "txHash": "0x1", "amount": "10"}, None)], sent),
                                sleep=slept.append, log=logs.append)
-    assert out == "claimed" and len(sent) == 2 and slept == [10, 10, 20, 10, 10]
+    assert out == "claimed" and len(sent) == 2 and slept == [10, 10, 31, 10, 10]
     assert sent[0][1]["nonce"] == sent[1][1]["nonce"] and "[1/20]" in "".join(logs)   # lần hỏi không tính là lần gửi
     assert sum("đang đóng" in m for m in logs) == 3 and sum("mở lại" in m for m in logs) == 2
 
@@ -764,3 +764,56 @@ def test_single_send_mode_does_not_watch_the_queue(monkeypatch):
     calls, sent = [], []
     fac.run_step({}, KEY, ADDR, NOW, _get(limits=_lim(accepting=False), calls=calls), _post([_busy(30)], sent), sleep=lambda s: 1 / 0)
     assert len(sent) == 1 and sum(u.endswith("/limits") for u in calls) == 1
+
+
+# ---- 24/12: chưa chi đủ từ lần nhận trước -> không gửi ---------------------------------------------------------------
+def test_an_unspent_grant_is_not_claimed_again_until_enough_is_paid():
+    ok = (200, {"success": True, "amount": 10, "txHash": "0x1"}, None)
+    sent, calls, since, st = [], [], [], {"last_ok_ts": NOW - 2000}
+    rec, out, alert = fac.run_step(st, KEY, ADDR, NOW, _get(calls=calls), _post([ok], sent), grants_fn=lambda a: [],
+                                   spend_fn=lambda a, t: since.append(t) or 0.2)
+    assert out == "wait-spend:0.200" and alert is None and sent == [] and calls == [] and since == [NOW - 2000]
+    assert rec["next_ts"] == int(NOW) + fac.SPEND_RETRY and not rec.get("nonce")
+    rec, out, _ = fac.run_step(rec, KEY, ADDR, NOW + 400, _get(), _post([ok], sent), grants_fn=lambda a: [],
+                               spend_fn=lambda a, t: fac.REFILL_MIN_SPEND)
+    assert out == "claimed" and len(sent) == 1
+
+
+def test_a_grant_taken_by_the_home_lane_counts_as_the_last_grant():
+    since = []
+    out = fac.run_step({"last_ok_ts": NOW - 9000}, KEY, ADDR, NOW, _get(), _post([], []),
+                       grants_fn=lambda a: [_batch(int(NOW) - 600)], spend_fn=lambda a, t: since.append(t) or 0.0)[1]
+    assert out == "wait-spend:0.000" and since == [int(NOW) - 600]
+
+
+def test_the_spend_check_never_blocks_when_unsure():
+    ok = (200, {"success": True, "amount": 10, "txHash": "0x1"}, None)
+
+    def boom(*a):
+        raise OSError("503")
+    for rec, grants, spend in (({"last_ok_ts": NOW - 2000}, lambda a: [], boom),                 # explorer lỗi
+                               ({"last_ok_ts": NOW - 2000}, boom, lambda a, t: None),
+                               ({}, lambda a: [], lambda a, t: 0.0),                             # chưa từng nhận
+                               ({"last_ok_ts": NOW - fac.DAY - 5}, lambda a: [], lambda a, t: 0.0),
+                               ({"last_ok_ts": NOW - 2000, "nonce": str(int(NOW - 60) * 1000)}, lambda a: [],
+                                lambda a, t: 0.0)):                                              # yêu cầu dở dang
+        sent = []
+        assert fac.run_step(rec, KEY, ADDR, NOW, _get(), _post([ok], sent), grants_fn=grants, spend_fn=spend)[1] == "claimed"
+        assert len(sent) == 1
+
+
+def test_the_agent_passes_its_paid_channels_to_the_spend_check(monkeypatch):
+    import agent_cron as ac
+
+    class R:
+        def raise_for_status(self): pass
+        def json(self): return {"data": [{"paymentStatus": "PAID", "updatedAt": NOW * 1000, "escrow": str(10**18)},
+                                         {"paymentStatus": "LOCKED", "updatedAt": NOW * 1000, "escrow": str(10**18)}]}
+    monkeypatch.setattr(ac, "_explorer_get", lambda *a, **k: R())
+    assert abs(ac._claim_paid_since(ADDR, NOW - 5) - 0.85) < 1e-9 and ac._claim_paid_since(ADDR, NOW + 5) == 0.0
+    monkeypatch.setenv("FLOP_FAUCET_AGENT_CLAIM", "on")
+    seen = {}
+    monkeypatch.setattr(fac, "run_step", lambda *a, **k: seen.update(k) or ({}, "wait", None))
+    monkeypatch.setattr("flop_gateway.wallet_key", lambda k: KEY)
+    ac.testnet_claim_step({}, KEY)
+    assert seen["spend_fn"] is ac._claim_paid_since
