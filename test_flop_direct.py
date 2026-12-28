@@ -4560,7 +4560,8 @@ def test_context_never_exceeds_one_argument_or_the_model_window():
     for src in (ascii_src, viet_src):
         for i in range(8):
             p = fd.build_prompt("q", i, 10 ** 9, src)
-            assert len(p.encode()) <= fd.CONTEXT_MAX_BYTES < 128 * 1024
+            assert len(p.encode()) <= fd.CONTEXT_MAX_BYTES
+            assert len(fd.build_prompt("q", i, fd.ARG_PROMPT_MAX_BYTES, src).encode()) <= fd.ARG_PROMPT_MAX_BYTES < 128 * 1024
             assert fd.est_tokens(p) <= fd.CONTEXT_MAX_TOKENS + 1
 
 
@@ -4580,7 +4581,7 @@ def test_context_reads_only_shipped_modules(tmp_path, monkeypatch):
     assert [n for n, _ in fd.context_sources()] == ["flop_x.py"]
 
 
-@pytest.mark.parametrize("raw", ["abc", "-1", "110001", "1.5"])
+@pytest.mark.parametrize("raw", ["abc", "-1", "150001", "1.5"])
 def test_bad_context_bytes_is_a_config_error(monkeypatch, raw):
     monkeypatch.setenv("FLOP_DIRECT_CONTEXT_BYTES", raw)
     cfg, errs = fd.config()
@@ -4652,12 +4653,12 @@ def _run_js(tmp_path, body, **cfg):
 const sent = []; let gn = 1000n, clock = 100, opt = %s;
 const c = { channelId: 1, pricePerGn: 1n, maxFlop: 10n ** 9n, limit: opt.limit ?? 64, receipt: { gN: 1000n }, request: { model: "m", max_tokens: 5 },
   forceSettlePayable: (b, n, g, p) => b * BigInt(n) + g * p,
-  rt: { basePerTurn: 1n, snapshot: async () => ({ block: 1000n, channel: { state: opt.state ?? "Open", openedAt: 900n, maxDuration: opt.left ? BigInt(opt.left + 100) : 1800n,
+  rt: { basePerTurn: 1n, snapshot: async () => ({ block: 1000n + BigInt(opt.perTurn ?? 0) * BigInt(sent.length), channel: { state: opt.state ?? "Open", openedAt: 900n, maxDuration: opt.left ? BigInt(opt.left + 100) : 1800n,
     snapshotCap: BigInt(opt.cap ?? 1000), currentCap: 5000n } }) },
   session: { aggregateGn: () => gn, chatTurn: async (r, pre) => { if (sent.length === opt.failAt) throw new Error("boom");
     await pre({ gN: 1000n }); sent.push(r.messages[0].content + r.max_tokens); gn += 1000n; clock += opt.sec ?? 10; return { gN: 1000n }; } } };
 if (opt.maxFlop) c.maxFlop = BigInt(opt.maxFlop);
-const done = await extraTurns(c, undefined, () => clock);
+const done = await extraTurns(c, undefined, () => clock, async () => opt.pace ? Math.floor((sent.length + 1) * opt.pace) : null);
 console.log(JSON.stringify({ done, sent }));
 """ % json.dumps(cfg) + body, encoding="utf-8")
     r = subprocess.run([_NODE, str(tmp_path / "t.mjs")], capture_output=True, text=True, timeout=60)
@@ -4675,12 +4676,29 @@ console.log(JSON.stringify({ done, sent }));
     ({"maxFlop": 3500}, 3, "escrow"),
     ({"state": "Closed"}, 1, "channel not open"),
     ({"maxFlop": 4500}, 4, "escrow"),                                   # lượt kế vượt biểu phí: dừng TRƯỚC khi miner làm
-    ({"left": 250, "sec": 30}, 2, "window"),                            # hết giờ của kênh: chừa chỗ cho đóng kênh
+    ({"left": 510, "sec": 30}, 2, "window"),                            # hết giờ của kênh: chừa chỗ cho đóng kênh
+    ({"perTurn": 100, "pace": 1}, 10, "limit, 9 recorded"),            # bằng chứng theo kịp: chạy hết
+    ({"perTurn": 100, "pace": 0.7}, 7, "evidence, 4 recorded"),         # bằng chứng ghi chậm hơn lượt: dừng sớm để kịp chốt
 ])
 def test_extra_turns_stop_conditions(tmp_path, cfg, done, why):
     out, err = _run_js(tmp_path, "", **cfg)
     assert out["done"] == done and len(out["sent"]) == done - 1 and why in err
     assert out["sent"] == [f"p{i}5" for i in range(2, done + 1)]
+
+
+@pytest.mark.skipif(not _NODE, reason="cần node")
+def test_evidence_count_reads_the_vector_length(tmp_path):
+    fd.write_turns(str(tmp_path), ["p2"], 1700)
+    (tmp_path / "e.mjs").write_text("""import { evidenceCount } from "./turns.mjs";
+const id = "0x" + "ab".repeat(32), h = (u) => { if (u.length !== 32) throw new Error("id"); return Buffer.alloc(16, 7); };
+let key; const get = (body) => async (u, o) => { key = JSON.parse(o.body).params[0]; return { json: async () => body }; };
+const n = (body, rpc = "http://x") => evidenceCount(id, rpc, get(body), h);
+console.log(JSON.stringify([await n({ result: "0xd000000000331c" }), await n({ result: "0x0101" }), await n({ result: null }),
+  await n({ error: {} }), await n({ result: "0x04" }, ""), key.endsWith("07".repeat(16) + "ab".repeat(32)), key.length]));
+""", encoding="utf-8")
+    r = subprocess.run([_NODE, str(tmp_path / "e.mjs")], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == [52, 64, 0, None, None, True, 2 + 64 + 32 + 64]
 
 
 @pytest.mark.skipif(not _NODE, reason="cần node")
@@ -4907,7 +4925,7 @@ def test_small_offers_are_escrowed_for_the_work_they_will_carry():
     kw = dict(escrow_max=fd.Decimal(3), fee=1.15, turns=40, turn_tokens=24_800, timeout=2360)
     fast, slow = [fd.best_rung([_rung(0.5, 1024, 1200)], MINER, MH, cap=c, **kw) for c in (34_000, 8_000)]
     assert float(slow["escrow"]) == 0.5 and slow["voucher"] < 0.2                # việc ít: trả đúng giá offer
-    assert float(fast["escrow"]) * 0.85 >= fast["voucher"] > 0.4                 # việc nhiều: cọc đủ để không bị chặn
+    assert float(fast["escrow"]) * 0.85 >= fast["voucher"] > 0.35                # việc nhiều: cọc đủ để không bị chặn
     assert fast["min_escrow"] == fd.Decimal("0.5") and fast["rate"] > slow["rate"]
     floored = fd.best_rung([_rung(0.5, 1024, 1200)], MINER, MH, cap=8_000, floor=fd.Decimal("1.3"), **kw)
     assert float(floored["escrow"]) == 1.3

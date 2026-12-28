@@ -85,10 +85,13 @@ MIN_TOKENS = 16
 # ĐỀ DÀI (FLOP_DIRECT_CONTEXT_BYTES, mặc định 0 = tắt). Voucher Agent từ runtime 1.14.57 = min(chi, 2e-8 x G_n) và G_n tính
 # cả token ĐỀ (docs.flop.network/docs/testnet-vouchers), nên đề ~40 token chỉ được ~0.00033 voucher dù cọc 20 FLOP. Bật
 # lên thì mỗi phiên nhờ model review một đoạn MÃ NGUỒN của chính agent (repo công khai), đoạn xoay theo prompt_idx.
-# Trần: đề đi qua MỘT tham số dòng lệnh (Linux giới hạn 128 KiB) và phải vừa cửa sổ 40960 token của Qwen3-14B cùng câu trả lời.
+# Trần: đề phải vừa cửa sổ 40960 token của Qwen3-14B cùng câu trả lời; riêng đề của lượt đầu đi qua MỘT tham số dòng lệnh (Linux giới
+# hạn 128 KiB) nên thêm trần ARG_PROMPT_MAX_BYTES. Đo 28/12, 11 lượt: token thật = 0.73-0.835 x est_tokens -> 45000 est = 33-38 nghìn token.
 QUESTION_MAX_CHARS = 4000
-CONTEXT_MAX_BYTES = 110_000
-CONTEXT_MAX_TOKENS = 30_000          # theo est_tokens (ước lượng dư)
+CONTEXT_MAX_BYTES = 150_000
+ARG_PROMPT_MAX_BYTES = 110_000
+CONTEXT_MAX_TOKENS = 45_000          # theo est_tokens (ước lượng dư)
+EST_TOKEN_SHARE = 0.76               # token thật / trần est (tỉ lệ giữa 0.787, đề thường dừng ở ~97% trần)
 GNPT_EMA = 0.5                       # trọng số số đo mới khi học GFLOP/token từ kênh đã settle
 _HASH_RE = re.compile(r"^0x[0-9a-fA-F]{64}$")
 DEFAULT_MAX_PER_DAY = 25.0         # FLOP escrow tối đa mỗi ngày UTC
@@ -619,7 +622,9 @@ VOUCHER_PER_GN = 2e-8
 TURN_BYTES_PER_TOKEN = 3.7           # đo 23/12: đề 85 KB = ~22.9k token
 RUNG_DEFAULT_CAP = 18000.0           # GFLOP/s, khi chưa biết công suất miner
 RUNG_CAP_USE = 0.8                   # phần công suất kênh nhiều lượt thật sự dùng được (đo 23/12: ~0.8)
-WINDOW_MARGIN_BLOCKS = 240           # settle phải vào chain trước maxDuration; miner đóng kênh mất tới ~4.5 phút
+# Settle phải vào chain trước maxDuration, trễ thì chain từ chối (AttestationStale) và kênh không có voucher. Đo 28/12, 273 kênh: từ bằng chứng
+# cuối tới settle giữa 4.6 phút, p75 8, p90 15. 240 khối (~7 phút) đã làm hỏng kênh 0x8a0db0c65b (34.4M G_n).
+WINDOW_MARGIN_BLOCKS = 500
 SETTLED_SHARE = Decimal("0.85")      # miner nhận 85% escrow: phần "chi đã settle" chắc chắn chặn trên voucher
 
 
@@ -1038,6 +1043,7 @@ CLI_SESSION_JS = "node_modules/@flop-labs/sdk/dist/compute-channel/direct-sessio
 TURNS_MAX = 64
 TURNS_SETTLE_RESERVE_SEC = 420       # chừa cho tất toán (chờ công suất, close, finality) trong FLOP_DIRECT_TIMEOUT_SEC
 TURNS_JS = r"""import { readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 const ANCHOR = `        let settlement;\n        stage = "settlement";\n`;
 const CALL = `        await (await import("/work/turns.mjs")).extraTurns({ session, request, receipt, rt, channelId,`
   + ` pricePerGn: opened.pricePerGn, maxFlop: options.maxFlop, limit: signed ? signed.offer.maxTurns : 1, forceSettlePayable });\n`;
@@ -1053,7 +1059,26 @@ export function patch(file) {
 }
 const log = (m) => process.stderr.write(`[turns] ${m}\n`);
 const RETRY_MS = 180_000;
-const WINDOW_MARGIN = 240n;
+const WINDOW_MARGIN = __WINDOW_MARGIN__n;
+// ComputeChannel.SessionEvidenceRegistrations: (Vec<(turn u32, hash, size u32)>, Option<transcript>).
+const EVIDENCE_KEY = "0x130ba67ef498736437f36679a246a754d3c2271bab3ca9ec2de5f674360d974b";
+// The miner must put one evidence record per turn on chain before it can settle, and a busy chain takes only a few a minute.
+// Returns how many are there, or null when that cannot be read (then only the other limits apply).
+export async function evidenceCount(channelId, rpc, get = fetch, hash128 = null) {
+  if (!rpc) return null;
+  try {
+    const id = typeof channelId === "string" ? Buffer.from(channelId.replace(/^0x/, ""), "hex") : Buffer.from(channelId);
+    const blake = hash128 ?? ((u8) => createRequire(`${process.cwd()}/`)("@polkadot/util-crypto").blake2AsU8a(u8, 128));
+    const key = EVIDENCE_KEY + Buffer.from(blake(id)).toString("hex") + id.toString("hex");
+    const r = await get(rpc, { method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(10_000),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "state_getStorage", params: [key] }) });
+    const j = await r.json();
+    if (j.error || !("result" in j)) return null;
+    if (j.result === null) return 0;
+    const b = Buffer.from(j.result.slice(2), "hex");
+    return (b[0] & 3) === 0 ? b[0] >> 2 : (b[0] & 3) === 1 ? b.readUInt16LE(0) >> 2 : null;
+  } catch { return null; }
+}
 const OFFER_WAIT_MS = 90_000;
 // The SDK takes the first offer that fits the escrow. Keep only offers with at least the turns the agent sized for.
 // An offer is single-use: among equal ones pick at random, so agents that read the same list do not all take the first.
@@ -1117,9 +1142,9 @@ export function steady(rt, { now = Date.now, sleep = (ms) => new Promise((r) => 
   return rt;
 }
 export async function extraTurns(c, cfg = JSON.parse(readFileSync(new URL("./turns.json", import.meta.url), "utf8")),
-  uptime = () => process.uptime()) {
+  uptime = () => process.uptime(), evidence = evidenceCount) {
   const limit = Math.min(cfg.prompts.length + 1, Number(c.limit));
-  let done = 1, biggest = c.receipt.gN, longest = 0, why = "limit";
+  let done = 1, biggest = c.receipt.gN, longest = 0, why = "limit", seen = null;
   log(`turn 1 verified, G_n ${biggest}, ${Math.round(uptime())} s after start`);
   try {
     for (; done < limit; done++) {
@@ -1134,7 +1159,14 @@ export async function extraTurns(c, cfg = JSON.parse(readFileSync(new URL("./tur
       const byChain = channel.maxDuration - WINDOW_MARGIN;
       if (c.session.aggregateGn() + biggest > cap * (byClock < byChain ? byClock : byChain)) { why = "capacity"; break; }
       // A turn that ends too late cannot be closed inside the channel's window.
-      if (block - channel.openedAt + BigInt(Math.ceil(longest / 1.5)) >= byChain) { why = "window"; break; }
+      const spent = block - channel.openedAt, next = BigInt(Math.ceil(longest / 1.5));
+      if (spent + next >= byChain) { why = "window"; break; }
+      // Nor can the channel settle before the miner has recorded every turn: stop while the backlog still fits.
+      seen = done >= 5 ? await evidence(c.channelId, cfg.rpc) : null;
+      if (seen !== null) {
+        const pace = Number(spent) / Math.max(seen, 1);
+        if (Number(spent) + Math.max(Number(next), (done + 1 - seen) * pace) >= Number(byChain)) { why = "evidence"; break; }
+      }
       if (c.forceSettlePayable(c.rt.basePerTurn, done + 1, c.session.aggregateGn() + biggest, c.pricePerGn) > c.maxFlop) {
         why = "escrow"; break;
       }
@@ -1155,11 +1187,11 @@ export async function extraTurns(c, cfg = JSON.parse(readFileSync(new URL("./tur
       longest = Math.max(longest, uptime() - up);
     }
   } catch (e) { why = `stopped: ${String(e?.message ?? e).slice(0, 160)}`; }
-  log(`${done} turns, G_n ${c.session.aggregateGn()}, ${why}`);
+  log(`${done} turns, G_n ${c.session.aggregateGn()}, ${why}${seen === null ? "" : `, ${seen} recorded on chain`}`);
   return done;
 }
 if (process.argv[2] === "patch") patch(process.argv[3]);
-"""
+""".replace("__WINDOW_MARGIN__", str(WINDOW_MARGIN_BLOCKS))
 
 
 def write_turns(workdir: str, prompts: list, timeout: int, pick: dict = None, rpc: str = "") -> None:
@@ -3022,7 +3054,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         cap_m = None
                 chance = max(1, rate_tier(st_m.get("rate")) + rate_tier(own_rate(st_m, now))) / 20
                 rungs[k] = best_rung(offer_cache[k][1], m["miner"], m["model_hash"], escrow_max=min(room), fee=fee_est or 0,
-                                     turns=cfg["turns"], turn_tokens=cfg["context_bytes"] / TURN_BYTES_PER_TOKEN + cfg["max_tokens"],
+                                     turns=cfg["turns"], turn_tokens=min(cfg["context_bytes"] / TURN_BYTES_PER_TOKEN,
+                                                                         CONTEXT_MAX_TOKENS * EST_TOKEN_SHARE) + cfg["max_tokens"],
                                      cap=cap_m, timeout=cfg["timeout"] + rpc0,
                                      floor=cfg["min_escrow"], chance=chance)
             best = max((r["rate"] for r in rungs.values() if r), default=0.0)
@@ -3135,7 +3168,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             sess_timeout = cfg["timeout"] + rpc_s
             p_idx = int(g.get("prompt_idx") or 0)
             question_i = build_prompt(plist[p_idx % len(plist)], p_idx, 0)
-            prompt_i = build_prompt(question_i, p_idx, cfg["context_bytes"])
+            prompt_i = build_prompt(question_i, p_idx, min(cfg["context_bytes"], ARG_PROMPT_MAX_BYTES))
             if cfg.get("max_duration"):
                 # CLI phải sống quá thời hạn kênh: SDK chỉ thu hồi escrow của kênh hỏng SAU openedAt + maxDuration.
                 sess_timeout = max(sess_timeout, int(cfg["max_duration"]) + MAXDUR_MARGIN_SEC + rpc_s)
