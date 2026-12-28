@@ -3581,6 +3581,60 @@ def test_a_miner_that_is_not_ready_is_skipped_without_a_session_or_a_fail_streak
     assert mst(st)["wait_why"] == "not ready" and not mst(st).get("fail_streak")
 
 
+CAP_MINER = "5HbcKhSiRPnLBATaN9NS8EA5AFRfVGczKnA5h4DK7J5A6NLE"      # khoá và dữ liệu đọc thật từ testnet 28/12
+CAP_KEYS = {"caps": "0x539f98b909cfe8e8302962f85ef79ea25bb3ebca2f8052bb57cc401c9814665f61aa4482c0d884ee3ca9582409c7004cf4bf25517d04db6922d3b5bc9d71eea0056b99061027e23e8c1040a44db42621",
+            "rate": "0x130ba67ef498736437f36679a246a754648e6b8e92ce856eade5e985d5c8c9fe61aa4482c0d884ee3ca9582409c7004cf4bf25517d04db6922d3b5bc9d71eea0056b99061027e23e8c1040a44db42621",
+            "res": "0x130ba67ef498736437f36679a246a754b9293717e522de6a6ee9f47d2882252461aa4482c0d884ee3ca9582409c7004cf4bf25517d04db6922d3b5bc9d71eea0056b99061027e23e8c1040a44db42621"}
+
+
+def _cap_chain(cap, rate, rows, head=1000):
+    """RPC giả: trần `cap`, mỗi kênh giữ `rate` (None = chưa đặt), `rows` = [(rate, lapses_at)]."""
+    n = len(rows)
+    vec = (bytes([n << 2]) if n < 64 else ((n << 2) | 1).to_bytes(2, "little")) + b"".join(
+        bytes(32) + r.to_bytes(8, "little") + e.to_bytes(4, "little") for r, e in rows)
+    data = {CAP_KEYS["caps"]: "0x" + cap.to_bytes(8, "little").hex() + "00" * 45,
+            CAP_KEYS["rate"]: None if rate is None else "0x" + rate.to_bytes(8, "little").hex(),
+            CAP_KEYS["res"]: "0x" + vec.hex() if rows else None}
+
+    def call(method, params):
+        return {"number": hex(head)} if method == "chain_getHeader" else data[params[0]]
+    return call
+
+
+def test_a_full_miner_is_recognised_from_chain_storage():
+    why = fd.miner_capacity_reason
+    # Lần hỏng thật 28/12: trần 238704, 20 kênh x 11935 -> còn 4.
+    full = why(_cap_chain(238704, 11935, [(11935, 2000)] * 20), CAP_MINER)
+    assert full.startswith(fd.CAP_FULL) and "238700/238704" in full
+    assert why(_cap_chain(238704, 11935, [(11935, 2000)] * 19), CAP_MINER) == ""
+    assert why(_cap_chain(238704, 11935, [(11935, 2000)] * 19 + [(11935, 1000)]), CAP_MINER) == ""   # kênh đã hết hạn
+    assert why(_cap_chain(500, None, []), CAP_MINER) == ""                     # chưa đặt mức giữ: một kênh giữ cả trần
+    assert why(_cap_chain(500, None, [(1, 2000)]), CAP_MINER)
+    assert why(_cap_chain(10 ** 9, 1, [(1, 2000)] * 64), CAP_MINER)            # chain giới hạn 64 kênh
+    assert why(_cap_chain(10 ** 9, 1, [(1, 2000)] * 63), CAP_MINER) == ""
+
+
+def test_unreadable_capacity_never_blocks_an_open():
+    def boom(method, params):
+        raise TimeoutError("slow")
+    assert fd.miner_capacity_reason(boom, CAP_MINER) == ""
+    assert fd.miner_capacity_reason(_cap_chain(1, 1, []), "khong phai dia chi") == ""
+    ok = _cap_chain(100, 50, [(100, 2000)])
+    assert fd.miner_capacity_reason(ok, CAP_MINER)
+    for bad in ("0x", "0x04ff", "0x02" + "00" * 44):                           # chain đổi cách lưu
+        assert fd.miner_capacity_reason(lambda m, p, b=bad: b if p == [CAP_KEYS["res"]] else ok(m, p), CAP_MINER) == ""
+
+
+def test_a_full_miner_is_skipped_and_checked_again_on_the_next_run(monkeypatch, three_miners):
+    monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "1")
+    cli, st = MultiCLI(), {}
+    r = step(st, cli, offers_fn=_offers_for(MINER, M2, M3), log=lambda *_: None,
+             ready_fn=lambda m: fd.CAP_FULL + " (20 kênh)" if m["miner"] == MINER else "")
+    assert r["outcome"] == "opened" and MINER not in cli.miners()
+    assert mst(st)["wait_why"] == "full" and mst(st)["wait_until"] == NOW + fd.CAP_FULL_BACKOFF_SEC
+    assert not mst(st).get("fail_streak")
+
+
 def test_min_escrow_hint_recognises_network_minimum_only():
     assert fd.min_escrow_hint("EscrowBelowMinimum") == (True, None)
     ok, v = fd.min_escrow_hint("session escrow below network minimum 5000000000000000000")

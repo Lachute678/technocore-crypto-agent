@@ -805,6 +805,49 @@ def rpc_not_ready_reason(call, now_ms) -> str:
     return ""
 
 
+# CHỖ TRỐNG CỦA MINER (D-0542): mỗi kênh giữ một phần công suất miner (G_n/s) tới khi hết hạn; tổng đã giữ + phần của kênh mới
+# vượt trần của miner thì chain từ chối lệnh mở (MinerCapacityFullyReserved) mà VẪN thu phí. 28/12: mất 1.27 FLOP ở 5HbcKhSi
+# (trần 238704, đã giữ 238700, mỗi kênh cần 11935). CLI không kiểm trước, nên đọc chain (miễn phí) ngay trước phiên.
+CAP_KEY = "0x539f98b909cfe8e8302962f85ef79ea25bb3ebca2f8052bb57cc401c9814665f"       # HwCalibration.BenchmarkBurstCaps
+CAP_RATE_KEY = "0x130ba67ef498736437f36679a246a754648e6b8e92ce856eade5e985d5c8c9fe"  # ComputeChannel.MinerCapacityReservationRate
+CAP_RES_KEY = "0x130ba67ef498736437f36679a246a754b9293717e522de6a6ee9f47d28822524"   # ComputeChannel.MinerCapacityReservations
+CAP_RES_LEN = 44                     # channel_id 32 byte + rate u64 + lapses_at u32
+CAP_RES_MAX = 64                     # maxCapacityReservationsPerMiner
+CAP_FULL = "miner hết chỗ"           # chỗ trống đổi từng phút: xem lại ngay lượt sau, không nghỉ như miner không sẵn sàng
+CAP_FULL_BACKOFF_SEC = 120
+
+
+def miner_capacity_reason(call, miner: str) -> str:
+    """'' nếu miner còn chỗ cho một kênh mới; lý do nếu chain sẽ từ chối. Không đọc / giải mã được (RPC lỗi, chain đổi cách
+    lưu) -> '' : không chặn, chain vẫn là nơi quyết định."""
+    try:
+        pk = fg.account_pubkey(miner)
+        tail = hashlib.blake2b(pk, digest_size=16).hexdigest() + pk.hex()
+        head = int(str(call("chain_getHeader", [])["number"]), 16)
+        cap_raw, rate_raw, res_raw = (bytes.fromhex(str(call("state_getStorage", [k + tail]) or "")[2:])
+                                      for k in (CAP_KEY, CAP_RATE_KEY, CAP_RES_KEY))
+        if len(cap_raw) < 8:
+            return ""
+        cap = int.from_bytes(cap_raw[:8], "little")
+        rate = int.from_bytes(rate_raw[:8], "little") if len(rate_raw) == 8 else cap      # không đặt = giữ cả trần
+        if res_raw:
+            skip = {0: 1, 1: 2}.get(res_raw[0] & 3)                                       # độ dài Vec (SCALE compact)
+            if skip is None:
+                return ""
+            n = int.from_bytes(res_raw[:skip], "little") >> 2
+            if len(res_raw) != skip + n * CAP_RES_LEN:
+                return ""
+            rows = [res_raw[skip + i * CAP_RES_LEN:][:CAP_RES_LEN] for i in range(n)]
+        else:
+            rows = []
+    except Exception:
+        return ""
+    live = [int.from_bytes(r[32:40], "little") for r in rows if int.from_bytes(r[40:44], "little") > head]
+    if sum(live) + rate > cap or len(live) >= CAP_RES_MAX:
+        return f"{CAP_FULL} ({len(live)} kênh đang giữ {sum(live)}/{cap} G_n/s, kênh mới cần {rate})"
+    return ""
+
+
 # PHÍ MẠNG THEO ĐỘ TẮC: phí giao dịch = hệ số phí (TransactionPayment::NextFeeMultiplier, tự tăng khi block đầy) x phần
 # theo weight. Testnet 03-04/12: hệ số từ ~4 lên 130-330 (thay đổi từng phút) -> phí forceOpen 0.034 -> 2.51 FLOP, cùng
 # weight; openChannelWithProfiledOffer ~1.4 lần forceOpen. Voucher = escrow, nên mỗi FLOP phí là một voucher mất.
@@ -2992,9 +3035,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 except Exception as e:
                     nr = f"kiểm sẵn sàng lỗi ({type(e).__name__})"
                 if nr:
-                    st.update(wait_until=now + NOT_READY_BACKOFF_SEC, wait_why="not ready")
+                    full = nr.startswith(CAP_FULL)
+                    rest = CAP_FULL_BACKOFF_SEC if full else NOT_READY_BACKOFF_SEC
+                    st.update(wait_until=now + rest, wait_why="full" if full else "not ready")
                     log(f"[direct] bỏ qua miner {m['miner'][:8]}… — {nr}; thử miner khác, kiểm lại sau "
-                        f"{NOT_READY_BACKOFF_SEC // 60} phút")
+                        f"{rest // 60} phút")
                     last = ("not_ready", f"miner {m['miner'][:8]}…: {nr}")
                     continue
             # Escrow: cố định (FLOP_DIRECT_MAX_FLOP) hoặc theo offer miner công bố. Chế độ offer mà miner không có
