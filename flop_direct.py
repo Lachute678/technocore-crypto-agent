@@ -121,7 +121,12 @@ STALE_PROBE_SEC = 3 * 3600
 # còn PAID trong cửa sổ 3 giờ. Testnet 27/11: 5EyqNiBM trả đều tới 19:09Z rồi chỉ còn timedout/REFUNDED, nhưng luật
 # 3 giờ vẫn coi là "ok" tới 22:09Z. Kênh còn mở (LOCKED) chỉ tính là "không PAID" khi đã quá HEALTH_LOCKED_SEC.
 HEALTH_DEGRADED_N = 3
-HEALTH_LOCKED_SEC = 30 * 60
+# 28/12: kênh nhiều lượt của miner trả tốt (m10.flopminer.org, 95/99) chốt sau ~63 phút; mức 30 phút đếm nhầm chúng là hỏng.
+HEALTH_LOCKED_SEC = 90 * 60
+# Kênh đã làm xong mà CLI hết giờ chờ chốt: miner thường vẫn chốt vài phút sau (kênh 0xd83d9b7e78: +13 phút). Chỉ tránh miner đó chừng này kể từ
+# giờ mở phiên. Trước đây chặn tới khi hoàn xong cọc, mà lệnh hoàn bị hoãn khi phí cao -> miner tốt bị chặn vô thời hạn.
+SETTLE_UNKNOWN = "cooperative settlement outcome unknown"
+SETTLE_UNKNOWN_BLOCK_SEC = 2 * 3600
 # Explorer SẬP (FLOPScan hay trả 503 "Era-T reader unavailable", 29/11 có lúc >15 phút): không đọc được kênh của miner
 # thì dùng lại sức khoẻ ĐÃ LƯU của miner đó nếu chưa quá HEALTH_CACHE_SEC, thay vì coi mọi miner là "không rõ" (khi
 # đó vòng xoay có thể rơi vào miner đã chết, mất ~10 phút + phí). Đọc hỏng một miner thì cả lượt coi explorer sập,
@@ -2773,9 +2778,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     def blocked(m):
         """Lý do miner này không dùng được ở lượt này, hoặc ''."""
         st = mstate(m)
-        if int(st.get("unknown_until") or 0) > now:
+        bad = [p for p in g["pending"] if p.get("error") and fg.same_account(p.get("miner") or "", m["miner"])]
+        late = [p for p in bad if str(p["error"]).startswith(SETTLE_UNKNOWN) and now - int(p.get("ts") or now) >= SETTLE_UNKNOWN_BLOCK_SEC]
+        # Khoản giữ 6 giờ của ĐÚNG phiên đó (hold == unknown_since) cũng hết ý nghĩa; khoản giữ vì lý do khác thì giữ nguyên.
+        if int(st.get("unknown_until") or 0) > now and not any(p.get("hold") and p["hold"] == st.get("unknown_since") for p in late):
             return "hold_unknown"
-        if any(p.get("error") and fg.same_account(p.get("miner") or "", m["miner"]) for p in g["pending"]):
+        if len(bad) > len(late):
             return "pending"
         if int(st.get("wait_until") or 0) > now:
             return "backoff"

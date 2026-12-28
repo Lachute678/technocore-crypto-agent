@@ -437,6 +437,21 @@ def test_unknown_settlement_outcome_holds_like_a_timeout():
     assert mst(st)["unknown_until"] == NOW + fd.UNKNOWN_HOLD_SEC
 
 
+@pytest.mark.parametrize("msg,after,opens", [
+    ("cooperative settlement outcome unknown; inspect finalized history", 600, False),          # miner có thể còn chốt
+    ("cooperative settlement outcome unknown; inspect finalized history", 2 * 3600 + 60, True),  # hoàn cọc còn hoãn: vẫn dùng lại miner
+    ("open submission outcome unknown", 2 * 3600 + 60, False),                                   # lý do khác: giữ đủ như cũ
+])
+def test_a_late_settlement_does_not_block_the_miner_until_the_refund(msg, after, opens):
+    err = json.dumps({"ok": False, "code": "SESSION_FAILED", "message": msg, "channel": CH2})
+    st, cli = {}, CLI()
+    step(st, CLI(session=(1, "", err)))
+    locked = {**paid(), "status": "open", "paymentStatus": "LOCKED"}
+    step(st, cli, explorer={CH2: locked}, now=NOW + after)
+    assert bool(cli.sessions()) is opens
+    assert CH2 in [p["channel"] for p in st[fd.KEY]["pending"]]                                   # vẫn theo dõi để hoàn cọc
+
+
 def test_unsupported_cli_option_stops_for_a_day():
     err = json.dumps({"ok": False, "code": "CLI_ERROR", "message": "error: unknown option '--via'"})
     st, alerts = {}, []
@@ -3107,7 +3122,7 @@ def test_keystore_password_is_masked(monkeypatch, capsys):
 def test_miner_with_recent_failures_counts_as_degraded():
     # Còn PAID trong 3 giờ nhưng 3 kênh có kết cục gần nhất đều hỏng (hoàn tiền / khoá quá lâu) -> chỉ thăm dò.
     rows = [_hch(fd.HEALTH_LOCKED_SEC + 60, "LOCKED"), _hch(2000, "REFUNDED"), _hch(2400, "REFUNDED"),
-            _hch(3000), _hch(3600)]
+            _hch(fd.HEALTH_LOCKED_SEC + 600), _hch(fd.HEALTH_LOCKED_SEC + 900)]
     assert fd.miner_health(rows, NOW)[0] == "stale"
     # Kênh còn khoá nhưng mới mở (chưa quá HEALTH_LOCKED_SEC) chưa tính là hỏng.
     fresh = [_hch(300, "LOCKED"), _hch(2000, "REFUNDED"), _hch(2400, "REFUNDED"), _hch(3000)]
@@ -3233,7 +3248,7 @@ def test_latest_outcome_paid():
     assert fd.latest_outcome_paid([_hch(300, "LOCKED")], NOW) is None                 # còn mới, chưa có kết cục
     assert fd.latest_outcome_paid([_hch(300, "REFUNDED"), _hch(900)], NOW) is False
     assert fd.latest_outcome_paid([_hch(300), _hch(900, "REFUNDED")], NOW) is True
-    assert fd.latest_outcome_paid([_hch(fd.HEALTH_LOCKED_SEC + 60, "LOCKED"), _hch(4000)], NOW) is False
+    assert fd.latest_outcome_paid([_hch(fd.HEALTH_LOCKED_SEC + 60, "LOCKED"), _hch(fd.HEALTH_LOCKED_SEC + 600)], NOW) is False
 
 
 # --- explorer sập: dùng sức khoẻ đã lưu (HEALTH_CACHE_SEC) -----------------------------------------------------
