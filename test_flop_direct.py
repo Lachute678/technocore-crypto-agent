@@ -4653,12 +4653,13 @@ def _run_js(tmp_path, body, **cfg):
 const sent = []; let gn = 1000n, clock = 100, opt = %s;
 const c = { channelId: 1, pricePerGn: 1n, maxFlop: 10n ** 9n, limit: opt.limit ?? 64, receipt: { gN: 1000n }, request: { model: "m", max_tokens: 5 },
   forceSettlePayable: (b, n, g, p) => b * BigInt(n) + g * p,
-  rt: { basePerTurn: 1n, snapshot: async () => ({ block: 1000n + BigInt(opt.perTurn ?? 0) * BigInt(sent.length), channel: { state: opt.state ?? "Open", openedAt: 900n, maxDuration: opt.left ? BigInt(opt.left + 100) : 1800n,
+  rt: { basePerTurn: 1n, snapshot: async () => ({ block: 1000n + (opt.batch ? BigInt(Math.floor(clock - 100)) : BigInt(opt.perTurn ?? 0) * BigInt(sent.length)), channel: { state: opt.state ?? "Open", openedAt: 900n, maxDuration: opt.left ? BigInt(opt.left + 100) : 1800n,
     snapshotCap: BigInt(opt.cap ?? 1000), currentCap: 5000n } }) },
   session: { aggregateGn: () => gn, chatTurn: async (r, pre) => { if (sent.length === opt.failAt) throw new Error("boom");
     await pre({ gN: 1000n }); sent.push(r.messages[0].content + r.max_tokens); gn += 1000n; clock += opt.sec ?? 10; return { gN: 1000n }; } } };
 if (opt.maxFlop) c.maxFlop = BigInt(opt.maxFlop);
-const done = await extraTurns(c, undefined, () => clock, async () => opt.pace ? Math.floor((sent.length + 1) * opt.pace) : null);
+const done = await extraTurns(c, undefined, () => clock, async () => opt.batch ? Math.floor((clock - 100) / opt.batch) * 5 : opt.pace ? Math.floor((sent.length + 1) * opt.pace) : null,
+  async (ms) => { clock += ms / 1000; });
 console.log(JSON.stringify({ done, sent }));
 """ % json.dumps(cfg) + body, encoding="utf-8")
     r = subprocess.run([_NODE, str(tmp_path / "t.mjs")], capture_output=True, text=True, timeout=60)
@@ -4678,7 +4679,8 @@ console.log(JSON.stringify({ done, sent }));
     ({"maxFlop": 4500}, 4, "escrow"),                                   # lượt kế vượt biểu phí: dừng TRƯỚC khi miner làm
     ({"left": 510, "sec": 30}, 2, "window"),                            # hết giờ của kênh: chừa chỗ cho đóng kênh
     ({"perTurn": 100, "pace": 1}, 10, "limit, 9 recorded"),            # bằng chứng theo kịp: chạy hết
-    ({"perTurn": 100, "pace": 0.7}, 7, "evidence, 4 recorded"),         # bằng chứng ghi chậm hơn lượt: dừng sớm để kịp chốt
+    ({"batch": 200, "sec": 40, "left": 1700}, 10, "limit, 5 recorded on chain, waited"),   # miner ghi theo đợt: chờ đợt kế, không dừng sớm
+    ({"perTurn": 120, "pace": 0.7}, 7, "evidence, 4 recorded"),         # bằng chứng ghi chậm hơn lượt: dừng sớm để kịp chốt
 ])
 def test_extra_turns_stop_conditions(tmp_path, cfg, done, why):
     out, err = _run_js(tmp_path, "", **cfg)

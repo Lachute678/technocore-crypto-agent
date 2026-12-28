@@ -1142,12 +1142,12 @@ export function steady(rt, { now = Date.now, sleep = (ms) => new Promise((r) => 
   return rt;
 }
 export async function extraTurns(c, cfg = JSON.parse(readFileSync(new URL("./turns.json", import.meta.url), "utf8")),
-  uptime = () => process.uptime(), evidence = evidenceCount) {
+  uptime = () => process.uptime(), evidence = evidenceCount, sleep = (ms) => new Promise((r) => setTimeout(r, ms))) {
   const limit = Math.min(cfg.prompts.length + 1, Number(c.limit));
-  let done = 1, biggest = c.receipt.gN, longest = 0, why = "limit", seen = null;
+  let done = 1, biggest = c.receipt.gN, longest = 0, why = "limit", seen = null, held = 0;
   log(`turn 1 verified, G_n ${biggest}, ${Math.round(uptime())} s after start`);
   try {
-    for (; done < limit; done++) {
+    for (; done < limit;) {
       const { block, channel } = await c.rt.snapshot(c.channelId);
       if (!channel || channel.state !== "Open") { why = "channel not open"; break; }
       const caps = [channel.snapshotCap ?? 0n, channel.currentCap ?? 0n];
@@ -1165,7 +1165,13 @@ export async function extraTurns(c, cfg = JSON.parse(readFileSync(new URL("./tur
       seen = done >= 5 ? await evidence(c.channelId, cfg.rpc) : null;
       if (seen !== null) {
         const pace = Number(spent) / Math.max(seen, 1);
-        if (Number(spent) + Math.max(Number(next), (done + 1 - seen) * pace) >= Number(byChain)) { why = "evidence"; break; }
+        if (Number(spent) + Math.max(Number(next), (done + 1 - seen) * pace) >= Number(byChain)) {
+          // Miners record in batches minutes apart, so early in the window a low count means "not yet", not "too slow".
+          if (Number(spent) >= Number(byChain) * 0.6) { why = "evidence"; break; }
+          held++;
+          await sleep(10_000);
+          continue;
+        }
       }
       if (c.forceSettlePayable(c.rt.basePerTurn, done + 1, c.session.aggregateGn() + biggest, c.pricePerGn) > c.maxFlop) {
         why = "escrow"; break;
@@ -1185,9 +1191,10 @@ export async function extraTurns(c, cfg = JSON.parse(readFileSync(new URL("./tur
         if (r.gN > biggest) biggest = r.gN;
       } finally { clearTimeout(timer); }
       longest = Math.max(longest, uptime() - up);
+      done++;
     }
   } catch (e) { why = `stopped: ${String(e?.message ?? e).slice(0, 160)}`; }
-  log(`${done} turns, G_n ${c.session.aggregateGn()}, ${why}${seen === null ? "" : `, ${seen} recorded on chain`}`);
+  log(`${done} turns, G_n ${c.session.aggregateGn()}, ${why}${seen === null ? "" : `, ${seen} recorded on chain`}${held ? `, waited ${held * 10} s for the miner` : ""}`);
   return done;
 }
 if (process.argv[2] === "patch") patch(process.argv[3]);
