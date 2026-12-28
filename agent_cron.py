@@ -3791,7 +3791,10 @@ def _claim_http_get_receipt(url, receipt):
 
 
 def _claim_http_post(url, body):
-    r = requests.post(url, json=body, headers={"User-Agent": UA, "Content-Type": "application/json"}, timeout=30)
+    import flop_agent_claim as fac
+    # Đơn đồng bộ: faucet giữ kết nối tới khi chuyển tiền xong, cần chờ lâu hơn.
+    wait = 30 if body.get("async") or not fac.sync_claims() else fac.SYNC_POST_TIMEOUT
+    r = requests.post(url, json=body, headers={"User-Agent": UA, "Content-Type": "application/json"}, timeout=wait)
     try:
         data = r.json() if r.content else None
     except ValueError:
@@ -6357,13 +6360,17 @@ def direct_network(testnet: bool) -> str:
 # 3000 s (50 phút); timeout-minutes của job nâng 55 -> 65 cho vừa.
 # 22/12: nhiều miner bị bỏ vì lượt chỉ còn thiếu vài chục tới vài trăm giây cho trọn 5 lượt -> trần 3400 s;
 # timeout-minutes 65 -> 72 để giữ nguyên biên ~15 phút.
-DIRECT_BUDGET_MAX_SEC = 3400.0
+# 27/12 (chủ ví): phiên 30 lượt ở miner khoá 2400 khối cần ~60 phút (đo: 40-47M G_n chốt sau ~1650 khối) -> trần 4500 s;
+# timeout-minutes 72 -> 90, vẫn chừa ~15 phút.
+# 27/12 (chủ ví): riêng một miner chạy 50 lượt, ~85-95 phút (đo ở ví khác: trả 25/25) -> trần 6300 s; timeout-minutes 90 -> 120.
+# 28/12 (chủ ví): miner đó lên 60 lượt, một phiên tới 6400 s -> trần 7200 s; timeout-minutes 120 -> 135, vẫn chừa 15 phút.
+DIRECT_BUDGET_MAX_SEC = 7200.0
 
 
 def direct_deadline() -> float:
     """Hạn của bước MUA TRỰC TIẾP (giây epoch). Phiên phải sống tới khi miner settle (thường 15-25 phút), nên không vừa
     ngân sách chung 900 s; sau bước này chỉ còn việc nhẹ (radar, telemetry, sao lưu KV). Mặc định 1020 s, trần
-    DIRECT_BUDGET_MAX_SEC: job có timeout-minutes 72 và còn các bước dựng môi trường/lưu cache ngoài Python."""
+    DIRECT_BUDGET_MAX_SEC: job có timeout-minutes 135 và còn các bước dựng môi trường/lưu cache ngoài Python."""
     if _RUN_STARTED is None:
         return float("inf")
     return _RUN_STARTED + max(60.0, min(DIRECT_BUDGET_MAX_SEC, _env_float("FLOP_DIRECT_RUN_BUDGET_SEC", 1020)))

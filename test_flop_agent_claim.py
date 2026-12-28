@@ -65,6 +65,18 @@ def test_wrong_network_or_genesis_never_signs():
         assert out.startswith("chain-mismatch") and sent == [] and rec["next_ts"] == int(NOW) + 3600
 
 
+def test_a_faucet_error_is_not_a_wrong_network():
+    # 25/12 17:57Z: /chain trả lỗi tạm -> bị ghi "chain-mismatch" và nghỉ 1 giờ dù mạng không đổi.
+    ok = _get()
+    for bad, reply in (("/chain", (502, None)), ("/chain", (503, {"error": "x"})), ("/chain", (200, None)), ("/limits", (503, None)),
+                       ("/limits", (200, None))):
+        sent = []
+        get = lambda u, bad=bad, reply=reply: reply if u.endswith(bad) else ok(u)  # noqa: E731
+        rec, out, alert = fac.run_step({"nonce": str(int(NOW) * 1000)}, KEY, ADDR, NOW, get, _post([], sent))
+        assert out.startswith("error-read:http") and sent == [] and alert is None
+        assert rec["next_ts"] == int(NOW) + fac.NETWORK_RETRY and rec["nonce"] == str(int(NOW) * 1000)
+
+
 def test_closed_or_low_balance_faucet_waits_without_posting():
     sent = []
     lim = {"faucet": {"status": "low_balance", "agent": {"claimPath": "/v1/testnet/agent-claims"}}}
@@ -355,8 +367,9 @@ def test_no_async_without_chain_flag_or_receipt_reader():
     assert all("async" not in body for _, body in sent)
 
 
-def test_edge_queue_busy_keeps_the_same_nonce():
-    # llms.txt 10/12: `queue: "busy"` = edge/proxy đầy trước khi tới faucet -> gửi lại ĐÚNG yêu cầu sau Retry-After.
+def test_edge_queue_busy_signs_a_fresh_nonce_at_the_next_burst():
+    # `queue: "busy"` = đầy trước khi tới faucet: giữ nonce trong đợt, đợt sau ký mới để luôn cao hơn nonce làn máy nhà
+    # (26/12: nonce giữ 2 giờ, lúc lọt cửa nhận 409 nonce_reused).
     sent = []
     busy = (503, {"reason": "faucet_busy", "queue": "busy"}, {"Retry-After": "90"})
     rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([busy], sent))
@@ -364,7 +377,26 @@ def test_edge_queue_busy_keeps_the_same_nonce():
     assert rec["next_ts"] == int(NOW) + 90
     ok = (200, {"success": True, "amount": 10, "txHash": "0x1"}, None)
     rec2, out2, _ = fac.run_step(rec, KEY, ADDR, NOW + 300, _get(), _post([ok], sent))
-    assert out2 == "claimed" and sent[1][1]["nonce"] == sent[0][1]["nonce"]
+    assert out2 == "claimed" and int(sent[1][1]["nonce"]) == int((NOW + 300) * 1000) > int(sent[0][1]["nonce"])
+
+
+def test_a_nonce_that_may_have_reached_the_faucet_is_kept_after_edge_busy(monkeypatch):
+    # Hết giờ chờ (có thể đã tới faucet) rồi mới báo đầy ở cổng: phải giữ ĐÚNG nonce đó cho đợt sau.
+    monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", "2")
+    sent, n = [], [0]
+
+    def post(url, req):
+        sent.append(req)
+        n[0] += 1
+        if n[0] == 1:
+            raise TimeoutError("x")
+        return (503, {"reason": "faucet_busy", "queue": "busy"}, {"Retry-After": "20"}) if n[0] < 4 else \
+            (200, {"success": True, "amount": 10, "txHash": "0x1"}, None)
+
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), post, sleep=lambda s: None)
+    assert out == "busy-edge-keep-nonce:503" and rec["nonce"] == sent[0]["nonce"]
+    rec, out, _ = fac.run_step(rec, KEY, ADDR, NOW + 1200, _get(), post, sleep=lambda s: None)
+    assert out == "claimed" and {r["nonce"] for r in sent} == {sent[0]["nonce"]}
 
 
 def test_faucet_queue_busy_without_edge_flag_still_signs_a_higher_nonce():
@@ -379,14 +411,14 @@ def test_faucet_queue_busy_without_edge_flag_still_signs_a_higher_nonce():
 def test_busy_tries_env_default_and_clamp(monkeypatch):
     monkeypatch.delenv("FLOP_FAUCET_BUSY_TRIES", raising=False)
     assert fac.busy_tries() == 1
-    for raw, want in (("15", 15), ("99", fac.BUSY_TRIES_MAX), ("0", 1), ("-3", 1), ("abc", 1), ("", 1)):
+    for raw, want in (("15", 15), ("30", 30), ("99", fac.BUSY_TRIES_MAX), ("0", 1), ("-3", 1), ("abc", 1), ("", 1)):
         monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", raw)
         assert fac.busy_tries() == want
 
 
-def test_burst_cadence_20_tries_20s_every_20min():
-    # chủ ví 23/12: đợt 20 lần, không hẹn thì cách 20 giây, mỗi 20 phút một đợt (sát ngưỡng Cloudflare 22 POST/18 phút)
-    assert (fac.BUSY_TRIES_MAX, fac.BUSY_PAUSE_SEC, fac.BUSY_BURST_WAIT) == (20, 20, 1200)
+def test_burst_cadence_30_sends_20_seconds_apart():
+    # 26/12: tối đa 30 lần như máy nhà, cách nhau 20 giây, mỗi 20 phút một đợt
+    assert (fac.BUSY_TRIES_MAX, fac.BUSY_PAUSE_SEC, fac.BUSY_BURST_WAIT) == (30, 20, 1200)
     assert (fac.BUSY_TRIES_MAX - 1) * fac.BUSY_PAUSE_SEC < fac.BUSY_BURST_WAIT
 
 
@@ -508,15 +540,32 @@ def test_burst_stops_before_window_closes_then_next_window(monkeypatch):
     monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", "15")
     sent, slept = [], []
     busy = (503, {"reason": "faucet_busy", "queue": "busy"}, None)
-    t0 = CYCLE0 + 21 * 60                                   # phút 21 của khung 14-4 (hết ở phút 24 = 1440 s)
+    t0 = CYCLE0 + 22 * 60                                   # phút 22 của khung 14-4 (hết ở phút 24 = 1440 s)
     w = fac.claim_window("14-4")
     rec, out, _ = fac.run_step({}, KEY, ADDR, t0, _get(), _post([busy] * 15, sent), sleep=slept.append,
                                log=lambda m: None, window=w)
     # chỉ gửi khi còn > SEND_MARGIN trước khi hết khung (1440 s)
-    n = sum(1 for k in range(15) if fac.in_window(t0 + k * fac.BUSY_PAUSE_SEC, w))
+    n = next(k for k in range(16) if not fac.in_window(t0 + k * fac.BUSY_PAUSE_SEC, w))   # lần đầu ra khỏi khung
     assert 1 < n < 15
     assert out == "busy-edge-keep-nonce:503" and len(sent) == n and len(slept) == n - 1
     assert rec["next_ts"] == CYCLE0 + 1200 + 840             # đầu khung kế tiếp của làn này
+
+
+def test_30_tries_fill_the_actions_window_without_entering_the_home_window(monkeypatch):
+    # làn Actions bắt đầu ~phút 12:45 của chu kỳ 20 phút, mỗi lần gửi ~22 giây kể cả chờ trả lời: 15 lần hết ở phút ~18
+    monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", "30")
+    w, home = fac.claim_window("11-1"), fac.claim_window("1-11")
+    t, at = [CYCLE0 + 12 * 60 + 45], []
+
+    def send(url, body):
+        at.append(t[0])
+        t[0] += 2
+        return 503, {"reason": "faucet_busy", "queue": "busy", "retryAfterSeconds": 28}, None
+
+    rec, out, _ = fac.run_step({}, KEY, ADDR, t[0], _get(), send, sleep=lambda x: t.__setitem__(0, t[0] + x),
+                               log=lambda m: None, window=w, clock=lambda: t[0])
+    assert out == "busy-edge-keep-nonce:503" and 18 <= len(at) < 30
+    assert all(fac.in_window(x, w) and not fac.in_window(x, home) for x in at) and at[-1] - at[0] > 7 * 60
 
 
 def test_nonce_reused_signs_above_faucet_floor_instead_of_6h(monkeypatch):
@@ -599,9 +648,9 @@ def test_main_waits_for_the_claim_before_saving_to_kv():
 
 # --- 502 khi hỏi biên nhận: hỏng thật (faucet nói transfer_failed) hay chưa rõ (SDK chính thức phân biệt, 23/12) ---
 
-def _poll_once(rec, answer, now=NOW, sent=None, post=(), logs=None):
+def _poll_once(rec, answer, now=NOW, sent=None, post=(), logs=None, **kw):
     return fac.run_step(rec, KEY, ADDR, now, _get(ACHAIN), _post(list(post), [] if sent is None else sent),
-                        http_get_receipt=_rcpt([answer], []), log=(logs if logs is not None else []).append)
+                        http_get_receipt=_rcpt([answer], []), log=(logs if logs is not None else []).append, **kw)
 
 
 def test_502_without_a_reason_keeps_the_receipt_and_the_nonce():
@@ -609,8 +658,9 @@ def test_502_without_a_reason_keeps_the_receipt_and_the_nonce():
         logs, nonce = [], str(int(NOW * 1000) - 60000)
         rec, out, alert = _poll_once({"nonce": nonce, "receipt": "rcpt-SECRET"}, (502, data, None), logs=logs)
         assert out == "async-poll-retry:502" and alert is None
-        assert rec["receipt"] == "rcpt-SECRET" and rec["nonce"] == nonce and rec["next_ts"] == int(NOW) + 300
-        assert any("chưa rõ (502" in m for m in logs)
+        assert rec["receipt"] == "rcpt-SECRET" and rec["nonce"] == nonce
+        named = bool((data or {}).get("reason"))                              # faucet nói lý do khác: đường cũ, hẹn 300 giây
+        assert rec["next_ts"] == int(NOW) + (300 if named else fac.ASYNC_POLL_MIN) and any("502" in m for m in logs)
 
 
 def test_transfer_failed_is_final_wherever_the_faucet_puts_it():
@@ -625,12 +675,54 @@ def test_transfer_failed_is_final_wherever_the_faucet_puts_it():
 
 def test_unclear_receipt_is_dropped_after_a_limit_and_the_same_nonce_is_resent():
     nonce, sent = str(int(NOW * 1000) - 60000), []
-    rec, _, _ = _poll_once({"nonce": nonce, "receipt": "r"}, (502, None, None))
-    rec, out, _ = _poll_once(rec, (502, None, None), now=NOW + fac.UNCLEAR_MAX - 1, sent=sent)
-    assert out == "async-poll-retry:502" and sent == []
+    rec, _, _ = _poll_once({"nonce": nonce, "receipt": "r"}, (503, None, None))
+    rec, out, _ = _poll_once(rec, (503, None, None), now=NOW + fac.UNCLEAR_MAX - 1, sent=sent)
+    assert out == "async-poll-retry:503" and sent == []
     ok = (200, {"success": True, "amount": 10, "txHash": "0x1"}, None)
-    rec, out, _ = _poll_once(rec, (502, None, None), now=NOW + fac.UNCLEAR_MAX + 299, sent=sent, post=[ok])
+    rec, out, _ = _poll_once(rec, (503, None, None), now=NOW + fac.UNCLEAR_MAX + 299, sent=sent, post=[ok])
     assert out == "claimed" and sent[0][1]["nonce"] == nonce and "receipt" not in rec and "unclear_ts" not in rec
+
+
+def test_a_repeated_502_signs_a_new_nonce_once_the_wallet_shows_no_grant():
+    nonce, sent, logs = str(int(NOW * 1000) - 60000), [], []
+    acc = (202, {"status": "pending", "receipt": "new"}, None)
+    rec, out, _ = _poll_once({"nonce": nonce, "receipt": "r"}, (502, None, None), sent=sent, grants_fn=lambda a: [])
+    assert out == "async-poll-retry:502" and sent == [] and rec["nonce"] == nonce
+    rec, out, _ = _poll_once(rec, (502, None, None), now=NOW + 300, sent=sent, post=[acc], logs=logs, grants_fn=lambda a: [])
+    assert out == "async-accepted" and len(sent) == 1 and int(sent[0][1]["nonce"]) > int(nonce)
+    assert rec["receipt"] == "new" and "unclear_ts" not in rec and any("ký nonce mới" in m for m in logs)
+
+
+def test_a_repeated_502_with_the_money_in_the_wallet_is_not_claimed_again():
+    nonce, sent = str(int(NOW * 1000) - 60000), []
+    rec, _, _ = _poll_once({"nonce": nonce, "receipt": "r"}, (502, None, None), grants_fn=lambda a: [])
+    rec, out, _ = _poll_once(rec, (502, None, None), now=NOW + 300, sent=sent, grants_fn=lambda a: [_batch(NOW + 90)])
+    assert out == "claimed-onchain" and sent == [] and rec["nonce"] is None and "receipt" not in rec
+
+
+def test_a_repeated_502_waits_longer_while_the_wallet_cannot_be_read():
+    def boom(a):
+        raise RuntimeError("explorer down")
+    for bad in (boom, lambda a: None, None):
+        nonce, sent = str(int(NOW * 1000) - 60000), []
+        rec, _, _ = _poll_once({"nonce": nonce, "receipt": "r"}, (502, None, None), grants_fn=bad)
+        rec, out, _ = _poll_once(rec, (502, None, None), now=NOW + fac.UNCLEAR_MAX - 1, sent=sent, grants_fn=bad)
+        assert out == "async-poll-retry:502" and sent == [] and rec["nonce"] == nonce
+        ok = (200, {"success": True, "amount": 10, "txHash": "0x1"}, None)
+        rec, out, _ = _poll_once(rec, (502, None, None), now=NOW + fac.UNCLEAR_MAX + 299, sent=sent, post=[ok], grants_fn=bad)
+        assert out == "claimed" and int(sent[0][1]["nonce"]) > int(nonce)
+
+
+def test_a_repeated_502_respects_the_window_and_the_spend_check():
+    w, t0 = fac.claim_window("11-1"), 1_797_984_000 + 58 * 60               # phút 18; lượt sau ở phút 3 = khung máy nhà
+    st = {"nonce": str((t0 - 60) * 1000), "receipt": "r"}
+    rec, _, _ = _poll_once(st, (502, None, None), now=t0, grants_fn=lambda a: [], window=w)
+    sent = []
+    rec2, out, _ = _poll_once(rec, (502, None, None), now=t0 + 300, sent=sent, grants_fn=lambda a: [], window=w)
+    assert out == "window-wait" and sent == [] and rec2["nonce"] is None and "receipt" not in rec2
+    old = [_batch(t0 - 3600)]                                                # máy nhà nhận 1 giờ trước, chưa chi đủ
+    rec3, out, _ = _poll_once(rec, (502, None, None), now=t0 + 300, sent=sent, grants_fn=lambda a: old, spend_fn=lambda a, t: 0.1)
+    assert out == "wait-spend:0.100" and sent == [] and rec3["nonce"] is None
 
 
 def test_a_clear_answer_restarts_the_unclear_clock():
@@ -666,19 +758,19 @@ def _busy(wait_body=None, header=None, queue="busy"):
 
 
 def test_busy_pause_is_never_shorter_than_the_faucet_asks():
-    assert [fac.busy_pause(w)[0] for w in (None, 0, 1, 20, 21, 36, 60, 90)] == [20, 20, 20, 20, 21, 36, 60, 90]
+    assert [fac.busy_pause(w)[0] for w in (None, 0, 1, 20, 21, 36, 60, 90)] == [20, 20, 20, 20, 20, 20, 20, 90]
     assert "hẹn 1s" in fac.busy_pause(1)[1] and "không hẹn" in fac.busy_pause(None)[1]
 
 
 def test_burst_waits_what_the_faucet_asks(monkeypatch):
     monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", "15")
     slept, logs, sent = [], [], []
-    ans = [_busy(28), _busy(header="33"), _busy(1), _busy(), _busy(queue="full", wait_body=45),
+    ans = [_busy(28), _busy(header="33"), _busy(1), _busy(), _busy(queue="full", wait_body=75),
            (503, {"reason": "indexer_unavailable", "retryAfterSeconds": 40}, None),
            (200, {"success": True, "amount": 10, "txHash": "0x1"}, None)]
     _, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post(ans, sent), sleep=slept.append, log=logs.append)
-    assert out == "claimed" and slept == [28, 33, 20, 20, 45, 40] and len(sent) == 7
-    assert "chờ 28s (faucet hẹn 28s)" in logs[0] and "không hẹn" in logs[3]
+    assert out == "claimed" and slept == [20, 20, 20, 20, 75, 20] and len(sent) == 7
+    assert "chờ 20s (faucet hẹn 28s)" in logs[0] and "không hẹn" in logs[3]
 
 
 def test_long_wait_ends_the_burst_and_is_honoured_next_time(monkeypatch):
@@ -686,7 +778,7 @@ def test_long_wait_ends_the_burst_and_is_honoured_next_time(monkeypatch):
     slept, sent = [], []
     rec, _, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([_busy(30), _busy(3000)], sent),
                              sleep=slept.append, log=lambda m: None)
-    assert slept == [30] and len(sent) == 2 and rec["next_ts"] == int(NOW) + 3030
+    assert slept == [20] and len(sent) == 2 and rec["next_ts"] == int(NOW) + 3020
     w, t0 = fac.claim_window("14-4"), 1_797_984_000 + 14 * 60                # 14 phút sau đầu chu kỳ: khung còn 10 phút
     slept, sent = [], []
     rec, _, _ = fac.run_step({}, KEY, ADDR, t0, _get(), _post([_busy(240)] * 15, sent), window=w,
@@ -730,7 +822,7 @@ def test_burst_waits_for_the_queue_to_open_before_every_send(monkeypatch):
     rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get_seq([op, shut, shut, op, shut, _lim(held=True), op]),
                                _post([_busy(31), (200, {"success": True, "txHash": "0x1", "amount": "10"}, None)], sent),
                                sleep=slept.append, log=logs.append)
-    assert out == "claimed" and len(sent) == 2 and slept == [10, 10, 31, 10, 10]
+    assert out == "claimed" and len(sent) == 2 and slept == [10, 10, 20, 10, 10]
     assert sent[0][1]["nonce"] == sent[1][1]["nonce"] and "[1/20]" in "".join(logs)   # lần hỏi không tính là lần gửi
     assert sum("đang đóng" in m for m in logs) == 3 and sum("mở lại" in m for m in logs) == 2
 
@@ -817,3 +909,215 @@ def test_the_agent_passes_its_paid_channels_to_the_spend_check(monkeypatch):
     monkeypatch.setattr("flop_gateway.wallet_key", lambda k: KEY)
     ac.testnet_claim_step({}, KEY)
     assert seen["spend_fn"] is ac._claim_paid_since
+
+
+# --- gửi đồng bộ (FLOP_FAUCET_SYNC, 26/12) -------------------------------------------------------------------------
+
+
+def _sync(monkeypatch, responses, rec=None, now=NOW, grants=None, sent=None):
+    monkeypatch.setenv("FLOP_FAUCET_SYNC", "on")
+    monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", "5")
+    sent = [] if sent is None else sent
+    out = fac.run_step(rec or {}, KEY, ADDR, now, _get(ACHAIN), _post(responses, sent), http_get_receipt=_rcpt([], []),
+                       grants_fn=grants, sleep=lambda s: None, log=lambda m: None)
+    return out, sent
+
+
+def test_sync_claim_omits_async_and_takes_the_direct_answer(monkeypatch):
+    busy = (503, {"reason": "faucet_busy", "queue": "busy"}, None)
+    ok = (200, {"success": True, "txHash": "0xabc", "amount": 10}, None)
+    (rec, out, alert), sent = _sync(monkeypatch, [busy, ok])
+    assert out == "claimed" and rec["claims"][-1]["tx"] == "0xabc" and "10 FLOP" in alert
+    assert len(sent) == 2 and all("async" not in b for _, b in sent) and sent[0][1]["nonce"] == sent[1][1]["nonce"]
+
+
+def test_sync_502_without_reason_stops_then_signs_a_new_nonce_only_when_wallet_is_unpaid(monkeypatch):
+    bad = (502, None, None)
+    (rec, out, _), sent = _sync(monkeypatch, [bad])
+    old = rec["nonce"]
+    assert out == "sync-502" and len(sent) == 1 and old == sent[0][1]["nonce"]
+    assert rec["next_ts"] == int(NOW) + fac.RENEW_AFTER
+
+    def unread(addr):
+        raise RuntimeError("explorer")
+    (r1, _, _), s1 = _sync(monkeypatch, [bad], rec=rec, now=NOW + 300, grants=unread)
+    assert s1[0][1]["nonce"] == old and r1["nonce"] == old                       # không đọc được ví: giữ nonce
+    (r2, _, _), s2 = _sync(monkeypatch, [bad], rec=rec, now=NOW + 300, grants=lambda a: [])
+    assert int(s2[0][1]["nonce"]) > int(old) and r2["sync_502"][0] == s2[0][1]["nonce"]
+
+
+def test_sync_timeout_then_edge_busy_signs_a_new_nonce_next_burst_when_the_wallet_is_unpaid(monkeypatch):
+    # 26/12: nonce hết giờ chờ bị giữ 3 giờ, làn kia dùng nonce cao hơn -> lúc lọt cửa nhận 409.
+    monkeypatch.setenv("FLOP_FAUCET_SYNC", "on")
+    monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", "2")
+    edge = (503, {"reason": "faucet_busy", "queue": "busy"}, {"Retry-After": "20"})
+
+    def go(rec, now, answers, grants):
+        seen, it = [], iter(answers)
+
+        def post(url, body):
+            seen.append(body["nonce"])
+            a = next(it)
+            if a is None:
+                raise TimeoutError("read")
+            return a
+        return fac.run_step(dict(rec), KEY, ADDR, now, _get(ACHAIN), post, http_get_receipt=_rcpt([], []),
+                            sleep=lambda s: None, grants_fn=grants)[0], seen
+
+    def unread(addr):
+        raise RuntimeError("explorer")
+    rec, s0 = go({}, NOW, [None, edge], lambda a: [])
+    assert s0[0] == s0[1] == rec["nonce"]
+    ok = (200, {"success": True, "txHash": "0xabc", "amount": 10}, {})
+    for now, grants, fresh in ((NOW + 1200, lambda a: [], True), (NOW + 1200, unread, False), (NOW + 120, lambda a: [], False)):
+        _, s1 = go({**rec, "next_ts": 0}, now, [ok], grants)
+        assert (int(s1[0]) > int(s0[0])) is fresh and (s1[0] == s0[0]) is not fresh
+
+
+def test_sync_timeout_repeats_the_same_nonce(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_SYNC", "on")
+    monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", "5")
+    seen = []
+
+    def post(url, body):
+        seen.append(body["nonce"])
+        if len(seen) == 1:
+            raise TimeoutError("read")
+        return 200, {"success": True, "txHash": "0xabc", "amount": 10}, {}
+    _, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(ACHAIN), post, http_get_receipt=_rcpt([], []),
+                             sleep=lambda s: None, log=lambda m: None)
+    assert out == "claimed" and seen[0] == seen[1]
+
+
+def test_sync_is_off_by_default_and_only_it_extends_the_post_timeout(monkeypatch):
+    import agent_cron
+    got = []
+
+    class R:
+        content, status_code, headers = b"", 200, {}
+    monkeypatch.setattr(agent_cron.requests, "post", lambda *a, **k: got.append(k["timeout"]) or R())
+    monkeypatch.delenv("FLOP_FAUCET_SYNC", raising=False)
+    assert fac.sync_claims() is False
+    agent_cron._claim_http_post("u", {"nonce": "1"})
+    monkeypatch.setenv("FLOP_FAUCET_SYNC", "on")
+    agent_cron._claim_http_post("u", {"nonce": "1"})
+    agent_cron._claim_http_post("u", {"nonce": "1", "async": True})
+    assert got == [30, fac.SYNC_POST_TIMEOUT, 30]
+
+
+# --- giữ đơn qua 502 (FLOP_FAUCET_KEEP_CLAIM, 27/12) -------------------------------------------------------------------
+
+def test_keep_claim_resends_the_same_nonce_through_502_then_gives_up_after_six_hours(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_KEEP_CLAIM", "on")
+    nonce, sent, logs = str(int(NOW * 1000) - 60000), [], []
+    edge = (503, {"reason": "faucet_busy", "queue": "busy"}, {"Retry-After": "28"})
+    rec, t = {"nonce": nonce, "receipt": "r", "last_nonce": nonce, "maybe_in": nonce}, NOW
+    while t < NOW + fac.HOLD_502_SEC:
+        rec, out, _ = _poll_once({**rec, "next_ts": 0}, (502, None, None), now=t, sent=sent, post=[edge], logs=logs, grants_fn=lambda a: [])
+        assert out.startswith("busy-edge-keep-nonce") and rec["nonce"] == nonce and rec["receipt"] == "r"
+        assert rec["next_ts"] <= t + 120                                          # hỏi lại ngay lượt sau, không đợi đợt kế
+        t += 300
+    assert len(sent) == fac.HOLD_502_SEC // 300 == 72 and {b["nonce"] for _, b in sent} == {nonce}
+    acc = (202, {"status": "pending", "receipt": "new"}, None)
+    rec, out, _ = _poll_once({**rec, "next_ts": 0}, (502, None, None), now=t, sent=sent, post=[acc], logs=logs, grants_fn=lambda a: [])
+    assert out == "async-accepted" and int(sent[-1][1]["nonce"]) > int(nonce) and rec["receipt"] == "new" and "bare502" not in rec
+    assert any("bỏ đơn cũ" in m for m in logs)
+
+
+def test_keep_claim_keeps_waiting_while_the_wallet_cannot_be_read_and_outside_its_window(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_KEEP_CLAIM", "on")
+    nonce = str(int(NOW * 1000) - 60000)
+    old = {"nonce": nonce, "receipt": "r", "bare502": [int(NOW) - 9000, 50]}
+    edge, sent = (503, {"reason": "faucet_busy", "queue": "busy"}, None), []
+    rec, out, _ = _poll_once(dict(old), (502, None, None), sent=sent, post=[edge], grants_fn=lambda a: None)
+    assert rec["nonce"] == nonce and rec["receipt"] == "r" and len(sent) == 1
+    w = fac.claim_window("11-1")
+    t0 = 1_797_984_000 + 3 * 60                                                 # phút 3: khung của máy nhà
+    rec, out, _ = _poll_once({"nonce": str((t0 - 60) * 1000), "receipt": "r"}, (502, None, None), now=t0, grants_fn=lambda a: [], window=w)
+    assert out == "window-wait" and rec["receipt"] == "r" and rec["next_ts"] == t0 + 300
+
+
+def test_keep_claim_final_answers_drop_the_receipt_with_the_nonce(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_KEEP_CLAIM", "on")
+    nonce = str(int(NOW * 1000) - 60000)
+    for ans in ((409, {"reason": "nonce_reused", "error": "greater than 5"}, None), (403, {"reason": "agent_spend_missing"}, None)):
+        rec, _, _ = _poll_once({"nonce": nonce, "receipt": "r"}, (502, None, None), post=[ans], grants_fn=lambda a: [])
+        assert rec["nonce"] is None and "receipt" not in rec and "bare502" not in rec
+    rec, out, _ = _poll_once({"nonce": nonce, "receipt": "r"}, (502, None, None), post=[(429, None, None)], grants_fn=lambda a: [])
+    assert out == "rate-limited-keep-claim:429" and rec["nonce"] == nonce and rec["receipt"] == "r"
+
+
+def test_keep_claim_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("FLOP_FAUCET_KEEP_CLAIM", raising=False)
+    assert fac.keep_claim() is False
+
+
+def test_keep_claim_gives_up_a_claim_that_is_too_old_even_without_a_502(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_KEEP_CLAIM", "on")
+    for age, kept in ((fac.KEEP_NONCE_AGE - 60, True), (fac.KEEP_NONCE_AGE + 60, False)):
+        nonce, sent = str(int((NOW - age) * 1000)), []
+        edge = (503, {"reason": "faucet_busy", "queue": "busy"}, None)
+        rec, _, _ = _poll_once({"nonce": nonce, "receipt": "r"}, (502, None, None), sent=sent, post=[edge], grants_fn=lambda a: [])
+        assert (rec["nonce"] == nonce and rec.get("receipt") == "r") is kept and len(sent) == 1
+
+
+# --- hai làn dùng chung một đơn (28/12) --------------------------------------------------------------------------------
+SLOT0 = int(NOW) - (int(NOW) - fac.SLOT_OFFSET) % fac.SLOT_SEC          # khung :04 / :24 / :44 gần nhất trước NOW
+
+
+def test_shared_nonce_is_the_same_whenever_either_lane_asks():
+    grant = SLOT0 - 5000
+    want = fac.shared_nonce(grant + 1400, grant)
+    assert int(want) % 1000 == 0 and (int(want) // 1000 - fac.SLOT_OFFSET) % fac.SLOT_SEC == 0
+    assert grant + 120 < int(want) // 1000 <= grant + 130 + fac.SLOT_SEC                # khoản cũ không bị nhầm là tiền của đơn mới
+    assert {fac.shared_nonce(grant + s, grant) for s in range(1400, fac.SHARED_BLOCK, 977)} == {want}
+    assert int(fac.shared_nonce(int(want) // 1000 + fac.SHARED_BLOCK, grant)) == int(want) + fac.SHARED_BLOCK * 1000
+    assert fac.shared_nonce(grant + 60, grant) is None                                   # chưa tới khung đầu tiên sau lần nhận
+    # số đó đã bỏ: khung mới nhất cao hơn mốc; mốc cao hơn mọi khung đã tới -> không có
+    assert int(fac.shared_nonce(NOW, grant, int(want))) == SLOT0 * 1000
+    assert fac.shared_nonce(NOW, grant, SLOT0 * 1000) is None
+    assert int(fac.shared_nonce(NOW, 0)) <= NOW * 1000 and int(fac.shared_nonce(NOW, NOW + 999)) <= NOW * 1000
+
+
+def test_shared_adopt_only_takes_a_newer_signature_slot():
+    ok = SLOT0 * 1000
+    assert fac.shared_adopt(ok - 1200000, ok, NOW)
+    for theirs in (ok - 1200000, ok - 2400000, ok + 1, ok + 60000, ok + 1200000 * 9, 0, None, "x"):
+        assert not fac.shared_adopt(ok - 1200000, theirs, NOW)
+
+
+def test_keep_claim_takes_over_the_home_lane_claim_on_409(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_KEEP_CLAIM", "on")
+    monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", "5")
+    mine, theirs, sent = str((SLOT0 - 1200) * 1000), str(SLOT0 * 1000), []
+    r409 = (409, {"reason": "nonce_reused", "error": f"sign a nonce greater than {theirs}"}, None)
+    rec, out, _ = _poll_once({"nonce": mine, "receipt": "r"}, (502, None, None), sent=sent, sleep=lambda s: None,
+                             post=[r409, (202, {"status": "pending", "receipt": "new"}, None)], grants_fn=lambda a: [])
+    assert out == "async-accepted" and [b["nonce"] for _, b in sent] == [mine, theirs] and rec["receipt"] == "new"
+    monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", "1")
+    rec, _, _ = _poll_once({"nonce": mine, "receipt": "r"}, (502, None, None), post=[r409], grants_fn=lambda a: [])
+    assert rec["nonce"] == theirs and "receipt" not in rec                               # hết lượt gửi: lượt sau gửi đơn chung
+
+
+def test_keep_claim_keeps_the_shared_nonce_when_only_the_edge_was_busy(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_KEEP_CLAIM", "on")
+    edge, sent, rec = (503, {"reason": "faucet_busy", "queue": "busy"}, None), [], {}
+    for k in range(4):
+        rec, out, _ = fac.run_step({**rec, "next_ts": 0}, KEY, ADDR, NOW + k * 1200, _get(), _post([edge], sent), grants_fn=lambda a: [])
+    assert len(sent) == 4 and {b["nonce"] for _, b in sent} == {fac.shared_nonce(NOW, 0)}
+
+
+def test_keep_claim_waits_for_the_next_slot_when_no_shared_nonce_is_ready(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_KEEP_CLAIM", "on")
+    for old in ({"last_ok_ts": int(NOW) - 60}, {"nonce_floor": SLOT0 * 1000 + 7}):       # vừa nhận tiền / mốc faucet cao hơn
+        sent = []
+        rec, out, _ = fac.run_step(dict(old), KEY, ADDR, NOW, _get(), _post([], sent), grants_fn=lambda a: [])
+        assert out == "wait-slot" and sent == [] and rec["next_ts"] == SLOT0 + 1200 and not rec.get("nonce")
+
+
+def test_keep_claim_can_still_try_the_wrapped_signature(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_KEEP_CLAIM", "on")
+    sent, bad = [], (401, {"reason": "claim_signature_invalid"}, None)
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([bad, (200, {"success": True, "amount": 10}, None)], sent),
+                               grants_fn=lambda a: [])
+    assert out == "claimed" and len(sent) == 2 and rec["variant"] == "wrapped"

@@ -4,6 +4,7 @@ import importlib.util
 import json
 from pathlib import Path
 
+import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 import flop_agent_claim as fac
@@ -77,6 +78,17 @@ def test_presign_refuses_wrong_seed_or_wrong_chain(tmp_path):
     assert not out.exists()
 
 
+@pytest.mark.parametrize("watch", [False, True])
+def test_a_faucet_error_is_retried_at_the_next_burst(watch):
+    # 25/12 18:01Z: /chain lỗi tạm -> "chain-mismatch", máy nhà nghỉ 1 giờ.
+    for bad, reply in (("/chain", (502, None)), ("/chain", (200, None)), ("/limits", (503, None))):
+        sent, st, now = [], {}, DAY0 + 20 * 3600
+        out = sp.run(_doc(), st, now, get=lambda u: reply if u.endswith(bad) else _get(u), post=_post([], sent),
+                     txs_fn=lambda a: [], watch=watch)
+        assert out.startswith("error-read:http") and sent == []
+        assert st["next_ts"] == now + (sp.WATCH_RETRY if watch else sp.TRANSIENT_WAIT)
+
+
 # --- gửi theo lịch -----------------------------------------------------------------------------------------------
 
 def test_before_next_ts_nothing_is_called():
@@ -110,7 +122,7 @@ def test_unknown_5xx_retries_every_20s_bounded_then_keeps_the_same_nonce():
     assert sent2[0]["nonce"] == sent[0]["nonce"]
 
 
-def test_busy_faucet_retries_every_20s_bounded_then_keeps_the_same_nonce():
+def test_busy_faucet_retries_every_20s_bounded_then_takes_the_newest_signature():
     sent, naps, st = [], [], {}
     now = DAY0 + 20 * 3600
     out = sp.run(_doc(), st, now, get=_get, post=_post([(503, {"reason": "faucet_busy", "queue": "busy"})] * sp.TRIES, sent),
@@ -118,10 +130,10 @@ def test_busy_faucet_retries_every_20s_bounded_then_keeps_the_same_nonce():
     assert out == "busy-retry-later" and len(sent) == sp.TRIES and naps == [sp.PAUSE_SEC] * (sp.TRIES - 1)
     assert len({b["nonce"] for b in sent}) == 1 and st["pending"] == sent[0]["nonce"]
     assert st["next_ts"] == now + sp.BUSY_WAIT
-    sent2 = []                                                  # đợt sau: CÙNG nonce dù đã có khung mới hơn
+    sent2 = []                                                  # chưa lần nào tới faucet: đợt sau dùng khung mới nhất
     out2 = sp.run(_doc(), st, now + 3700, get=_get, post=_post([(200, {"success": True, "txHash": "0x1"})], sent2),
                   txs_fn=lambda a: [])
-    assert out2.startswith("claimed") and sent2[0]["nonce"] == sent[0]["nonce"] and "busy_nonce" not in st
+    assert out2.startswith("claimed") and int(sent2[0]["nonce"]) > int(sent[0]["nonce"]) and "busy_nonce" not in st
 
 
 def test_busy_past_the_edge_takes_a_newer_signature_but_edge_busy_keeps_it():
@@ -445,9 +457,9 @@ def test_long_retry_after_defers_to_the_next_scheduled_run():
     assert out == "async-pending" and st["next_ts"] == now + 600 and st["receipt"] == "r"
 
 
-def test_busy_cadence_20_tries_20s_every_20min():
-    # chủ ví 23/12: đợt 20 lần, không hẹn thì cách 20 giây, mỗi 20 phút một đợt; đợt phải xong trước giờ đợt kế
-    assert (sp.TRIES, sp.PAUSE_SEC, sp.BUSY_WAIT) == (20, 20, 1200)
+def test_busy_cadence_30_sends_20_seconds_apart():
+    # chủ ví 25/12 22h25: máy nhà 30 lần (làn Actions cũng 30 từ 26/12) cách nhau 20 giây, mỗi 20 phút một đợt; đợt phải xong trước giờ đợt kế
+    assert (sp.TRIES, fac.BUSY_TRIES_MAX, sp.PAUSE_SEC, sp.BUSY_WAIT) == (30, 30, 20, 1200)
     assert (sp.TRIES - 1) * sp.PAUSE_SEC < sp.BUSY_WAIT
 
 
@@ -457,13 +469,16 @@ HOME_W = fac.claim_window("4-14")                             # khung mẫu cho 
 
 
 def test_home_window_matches_task_schedule_and_presigned_slots():
-    w = fac.claim_window(sp.HOME_WINDOW)
-    assert w == (60, 660)
+    w = fac.claim_window("1-11")                               # khung cũ của máy nhà (đặt lại bằng biến trên máy); làn Actions 11-1
+    assert w == (60, 660) and sp.HOME_WINDOW == "1-11"         # 28/12: về lại khung của máy nhà
+    gh = fac.claim_window("11-1")                              # hai làn không bao giờ cùng được gửi
+    assert not any(fac.in_window(DAY0 + s, w) and fac.in_window(DAY0 + s, gh) for s in range(1200))
     for h in range(24):                                        # chữ ký HH:05Z và lượt :01:29 / :21:29 / :41:29
         assert fac.in_window(DAY0 + h * 3600 + 5 * 60, w)
         assert fac.in_window(DAY0 + h * 3600 + 60 + 29, w)
-    # đợt TRIES lần x PAUSE_SEC bắt đầu :01:29 xong trước khi hết khung (phút 11)
-    assert fac.in_window(DAY0 + 60 + 29 + (sp.TRIES - 1) * sp.PAUSE_SEC, w)
+    # bắt đầu :01:29, 20 giây một lần: 27 lần nằm trong khung; :06:29 (lượt đầu bị lỡ) còn 12 lần
+    assert [fac.in_window(DAY0 + 60 + 29 + k * sp.PAUSE_SEC, w) for k in range(sp.TRIES)] == [True] * 27 + [False] * 3   # khung dừng đợt
+    assert sum(fac.in_window(DAY0 + 6 * 60 + 29 + k * sp.PAUSE_SEC, w) for k in range(sp.TRIES)) == 12
 
 
 def test_home_outside_window_sends_nothing():
@@ -476,13 +491,35 @@ def test_home_outside_window_sends_nothing():
 
 def test_home_burst_stops_at_window_end_then_next_window():
     sent, naps, st = [], [], {}
-    now = DAY0 + 20 * 3600 + 11 * 60                           # phút 11: còn 3 phút khung
+    now = DAY0 + 20 * 3600 + 12 * 60                           # phút 12: còn 2 phút khung
     out = sp.run(_doc(), st, now, get=_get, post=_post([(503, {"reason": "faucet_busy"})] * sp.TRIES, sent),
                  txs_fn=lambda a: [], sleep=naps.append, log=lambda m: None, window=HOME_W)
-    n = sum(1 for k in range(sp.TRIES) if fac.in_window(now + k * sp.PAUSE_SEC, HOME_W))
+    n = next(k for k in range(sp.TRIES) if not fac.in_window(now + k * sp.PAUSE_SEC, HOME_W))   # lần đầu ra khỏi khung
     assert 1 < n < sp.TRIES
     assert out == "busy-retry-later" and len(sent) == n and st["pending"] == sent[0]["nonce"]
     assert st["next_ts"] == DAY0 + 20 * 3600 + 20 * 60 + 240
+
+
+def test_home_burst_takes_the_slot_about_to_open_but_keeps_a_nonce_that_may_have_reached_the_faucet():
+    w, edge = fac.claim_window("4-14"), (503, {"reason": "faucet_busy", "queue": "busy"})
+    slot = DAY0 + 20 * 3600 + 5 * 60
+    old = str((DAY0 + 19 * 3600 + 5 * 60) * 1000)
+    ok = (200, {"success": True, "txHash": "0x1"})
+    for reached, want in ((False, str(slot * 1000)), (True, old)):   # chỉ bị đầy ở cổng -> mới; từng hết giờ chờ -> giữ
+        sent, st = [], {"pending": old, "busy_nonce": old, **({"maybe_in": old} if reached else {})}
+        out = sp.run(_doc(), st, slot - 30, get=_get, post=_post([ok], sent), txs_fn=lambda a: [], window=w)
+        assert out.startswith("claimed") and sent[0]["nonce"] == want
+    # hết giờ chờ trong đợt rồi mới báo đầy: được đánh dấu để đợt sau giữ nguyên
+    sent, st, n = [], {}, [0]
+
+    def post(url, body):
+        sent.append(body)
+        n[0] += 1
+        if n[0] == 1:
+            raise TimeoutError("x")
+        return edge[0], edge[1], {}
+    sp.run(_doc(), st, slot + 5, get=_get, post=post, txs_fn=lambda a: [], sleep=lambda s: None, log=lambda m: None, window=w)
+    assert st["pending"] == st["busy_nonce"] == st["maybe_in"] == sent[0]["nonce"]
 
 
 def test_home_nonce_reused_moves_to_next_signature_above_floor_not_6h():
@@ -510,9 +547,9 @@ def _resume(st, now, answer, sent=None, post=(), logs=None):
                   post=_post(list(post), [] if sent is None else sent))
 
 
-def test_home_502_without_a_reason_keeps_the_receipt_then_resends_the_same_nonce():
+def test_home_502_without_a_reason_keeps_the_receipt_then_resends_the_same_nonce_when_none_is_newer():
     now, sent, logs = DAY0 + 20 * 3600, [], []
-    nonce = _doc()["claims"][0]["nonce"]
+    nonce = sp.pick(_doc(), {}, now + fac.UNCLEAR_MAX)["nonce"]  # chữ ký mới nhất đã tới giờ: không có cái nào mới hơn
     for data in (None, {}, {"error": "Bad gateway"}):
         st = {"pending": nonce, "receipt": "rcpt-SECRET"}
         assert _resume(st, now, (502, data), logs=logs) == "async-poll-retry:502"
@@ -522,6 +559,74 @@ def test_home_502_without_a_reason_keeps_the_receipt_then_resends_the_same_nonce
     later = now + fac.UNCLEAR_MAX
     out = _resume(st, later, (502, None), sent=sent, post=[(200, {"success": True, "txHash": "0x5"})])
     assert out.startswith("claimed") and sent[0]["nonce"] == nonce and "unclear_ts" not in st
+
+
+def _two():
+    cs = sorted(_doc()["claims"], key=lambda c: c["not_before"])
+    return cs[0]["nonce"], cs[1]["nonce"], cs[1]["not_before"] + 30
+
+
+def _grant(ts, amount="10,000,000,000,000,000,000"):
+    return {"hash": "0xg", "timestamp": ts * 1000, "success": True, "section": "balances", "method": "transferKeepAlive",
+            "sender": "5Fau", "params": [{"Id": ADDR}, amount]}
+
+
+def test_home_502_that_stays_switches_to_the_newer_signature():
+    old, new, now = _two()
+    st, sent, naps, logs = {"pending": old, "receipt": "rcpt-SECRET", "busy_nonce": old}, [], [], []
+    out = sp.run(_doc(), st, now, get=_get_async, txs_fn=lambda a: [], sleep=naps.append, log=logs.append,
+                 get_receipt=_poll([(502, None), (502, None)], []), post=_post([(200, {"success": True, "txHash": "0x5"})], sent))
+    assert naps == [60] and out.startswith("claimed") and [x["nonce"] for x in sent] == [new]
+    assert old in st["used"] and not {"receipt", "unclear_ts", "busy_nonce"} & set(st)
+    assert any("chữ ký mới hơn" in m for m in logs) and not any("SECRET" in m for m in logs)
+
+
+def test_home_only_a_lasting_502_drops_the_signature():
+    old, _, now = _two()
+    for code in (503, 504, 520, 429):
+        st = {"pending": old, "receipt": "r", "unclear_ts": now - 600}
+        assert _resume(st, now, (code, None)) == f"async-poll-retry:{code}"
+        assert st["pending"] == old and st["receipt"] == "r" and old not in st.get("used", [])
+    st, sent = {"pending": old, "receipt": "r"}, []                                 # 502 một lần rồi có kết quả: vẫn là chữ ký cũ
+    out = sp.run(_doc(), st, now, get=_get_async, txs_fn=lambda a: [], sleep=lambda s: None, log=lambda m: None, post=_post([], sent),
+                 get_receipt=_poll([(502, None), (200, {"status": "finalized", "txHash": "0x7"})], []))
+    assert out.startswith("claimed-async") and not sent and "unclear_ts" not in st
+
+
+def test_home_502_then_a_late_grant_does_not_claim_again():
+    old, _, now = _two()
+    st, sent, reads = {"pending": old, "receipt": "r", "last_ok_ts": now - 7200}, [], []
+
+    def txs(a):
+        reads.append(a)
+        return [] if len(reads) == 1 else [_grant(now - 20)]
+    out = sp.run(_doc(), st, now, get=_get_async, txs_fn=txs, sleep=lambda s: None, log=lambda m: None, spend_fn=lambda a, t: 1.0,
+                 get_receipt=_poll([(502, None), (502, None)], []), post=_post([], sent))
+    assert out == "claimed-late" and not sent and st["last_ok_ts"] == now - 20 and st["next_ts"] == now + sp.REFILL_RETRY
+
+
+def test_home_502_with_only_the_old_grant_claims_again():
+    old, new, now = _two()
+    st, sent = {"pending": old, "receipt": "r", "last_ok_ts": now - 7200}, []       # khoản cũ vẫn nằm trong lịch sử ví
+    out = sp.run(_doc(), st, now, get=_get_async, txs_fn=lambda a: [_grant(now - 7200)], sleep=lambda s: None, log=lambda m: None,
+                 spend_fn=lambda a, t: 1.0, get_receipt=_poll([(502, None), (502, None)], []),
+                 post=_post([(200, {"success": True, "txHash": "0x5"})], sent))
+    assert out.startswith("claimed:") and [x["nonce"] for x in sent] == [new]
+
+
+def test_home_watch_claims_again_within_minutes_of_a_502():
+    w = _World([(0, 10 ** 9)], answer=(202, {"status": "pending", "receipt": "r"}), headers={"Retry-After": "24"})
+    w.t = float(W0 + 600)
+    old = _doc()["claims"][0]["nonce"]
+    w.st.update(pending=old)
+    polls = iter([(202, {"status": "pending"})] * 3 + [(502, None)] * 2 + [(200, {"status": "finalized", "txHash": "0x9"})])
+    out = sp.run(_doc(), w.st, w.t, get=lambda u: (200, _get_async(u)[1]) if u.endswith("/chain") else w.get(u), post=w.post,
+                 txs_fn=lambda a: [], sleep=w.sleep, log=w.logs.append, clock=lambda: w.t, watch=True,
+                 save=lambda: w.saves.append(dict(w.st)), get_receipt=lambda u, r: (*next(polls), {"Retry-After": "24"}))
+    assert out.startswith("claimed-async:finalized") and len(w.sent) == 2
+    (a, n1, _), (b, n2, _) = w.sent
+    assert n1 == old and int(n2) > int(n1) and b - a <= 200                         # trước: bỏ lượt, ~8 phút sau mới xin lại
+    assert any(s.get("receipt") is None and old in (s.get("used") or []) for s in w.saves)
 
 
 def test_home_transfer_failed_in_reason_is_final_and_logged():
@@ -541,15 +646,15 @@ def test_home_post_answered_502_transfer_failed_is_not_resent_in_the_burst():
     assert st["next_ts"] == now + 3600
 
 
-# --- Chờ đúng số giây faucet hẹn, tối thiểu 20 (23/12) ---
+# --- 20 giây một lần; faucet hẹn trên 60 giây thì chờ đủ (25/12 tối) ---
 
 def test_home_burst_waits_what_the_faucet_asks():
     now, sent, naps, logs, st = DAY0 + 20 * 3600, [], [], [], {}
     ans = [(503, {"reason": "faucet_busy", "queue": "busy", "retryAfterSeconds": w}) for w in (31, 28, 1)]
     ans += [(503, {"reason": "faucet_busy"}), (200, {"success": True, "txHash": "0x1"})]
     out = sp.run(_doc(), st, now, get=_get, post=_post(ans, sent), txs_fn=lambda a: [], sleep=naps.append, log=logs.append)
-    assert out.startswith("claimed") and naps == [31, 28, 20, sp.PAUSE_SEC] and len({b["nonce"] for b in sent}) == 1
-    assert "chờ 31s (faucet hẹn 31s)" in logs[0] and "không hẹn" in logs[3]
+    assert out.startswith("claimed") and naps == [20, 20, 20, sp.PAUSE_SEC] and len({b["nonce"] for b in sent}) == 1
+    assert "chờ 20s (faucet hẹn 31s)" in logs[0] and "không hẹn" in logs[3]
 
 
 def test_home_burst_fits_the_window_and_a_long_wait_is_not_cut_short():
@@ -557,7 +662,7 @@ def test_home_burst_fits_the_window_and_a_long_wait_is_not_cut_short():
     now, sent, st = DAY0 + 20 * 3600 + 4 * 60 + 44, [], {}
     sp.run(_doc(), st, now, get=_get, post=_post([ans] * sp.TRIES, sent), txs_fn=lambda a: [], sleep=lambda s: None,
            log=lambda m: None, window=HOME_W)
-    assert len(sent) >= 17 and st["next_ts"] == DAY0 + 20 * 3600 + 24 * 60
+    assert len(sent) == 27 < sp.TRIES and st["next_ts"] == DAY0 + 20 * 3600 + 24 * 60          # khung hết trước 30 lần
     for w in (HOME_W, None):
         sent, naps, st = [], [], {}
         out = sp.run(_doc(), st, now, get=_get, txs_fn=lambda a: [], sleep=naps.append, log=lambda m: None, window=w,
@@ -585,8 +690,8 @@ def test_home_waits_for_the_queue_to_open_and_does_not_count_the_checks():
     out = sp.run(_doc(), st, now, get=_get_queue([True, False, False, True, False, True]), txs_fn=lambda a: [],
                  sleep=naps.append, log=logs.append, window=HOME_W,
                  post=_post([(503, {"reason": "faucet_busy", "queue": "busy"}), (200, {"success": True, "txHash": "0x1"})], sent))
-    assert out.startswith("claimed") and len(sent) == 2 and naps == [10, 10, sp.PAUSE_SEC, 10]
-    assert any("[1/20]" in m for m in logs) and sum("mở lại" in m for m in logs) == 2
+    assert out.startswith("claimed") and len(sent) == 2 and naps == [sp.WATCH_POLL_SEC] * 2 + [sp.PAUSE_SEC, sp.WATCH_POLL_SEC]
+    assert any("[1/30]" in m for m in logs) and sum("mở lại" in m for m in logs) == 2
 
 
 def test_home_closed_all_window_sends_nothing_and_frees_the_signature():
@@ -605,7 +710,420 @@ def test_home_burst_uses_the_real_clock_for_the_window():
     t[0] = now
 
     def slow(sec):
-        t[0] += sec + 15                                           # mạng chậm: mỗi vòng tốn thêm 15 giây
+        t[0] += sec + 20                                           # mạng chậm: mỗi vòng tốn thêm 20 giây
     out = sp.run(_doc(), {}, now, get=_get, post=_post([(503, {"reason": "faucet_busy"})] * sp.TRIES, sent),
                  txs_fn=lambda a: [], sleep=slow, log=lambda m: None, window=HOME_W, clock=lambda: t[0])
     assert out == "busy-retry-later" and len(sent) < sp.TRIES and fac.in_window(t[0], HOME_W)
+
+
+# --- Máy nhà canh liên tục (25/12) ---
+
+SHUT = {"faucet": {"status": "open", "agent": {"claimPath": "/v1/testnet/agent-claims", "queue": {"accepting": False}}}}
+W0 = DAY0 + 20 * 3600 + 11 * 60 + 29                          # phút 11:29 = ngoài khung 1-11 cũ
+
+
+class _World:
+    """Faucet mở trong các khoảng [a, b) giây tính từ W0; đồng hồ thật chạy theo sleep."""
+
+    def __init__(self, opens, answer=(503, {"reason": "faucet_busy", "queue": "busy"}), headers=None, state=None):
+        self.t, self.opens, self.answer, self.headers = float(W0), opens, answer, headers or {}
+        self.st, self.sent, self.polls, self.saves, self.logs = state if state is not None else {}, [], 0, [], []
+
+    def is_open(self):
+        return any(a <= self.t - W0 < b for a, b in self.opens)
+
+    def get(self, url):
+        if url.endswith("/chain"):
+            return 200, {"network": "testnet", "genesisHash": GEN}
+        self.polls += 1
+        return 200, LIMITS if self.is_open() else SHUT
+
+    def post(self, url, body):
+        self.sent.append((self.t - W0, body["nonce"], self.is_open()))
+        return (*self.answer, self.headers)
+
+    def sleep(self, s):
+        self.t += s
+
+    def run(self):
+        return sp.run(_doc(), self.st, self.t, get=self.get, post=self.post, txs_fn=lambda a: [], sleep=self.sleep, log=self.logs.append,
+                      clock=lambda: self.t, watch=True, save=lambda: self.saves.append(json.loads(json.dumps(self.st))))
+
+    def day(self, seconds):
+        """Tác vụ Windows: 5 phút một lần, bỏ qua lần nào lượt cũ còn chạy."""
+        tick = W0
+        while tick < W0 + seconds:
+            if self.t <= tick:
+                self.t = float(tick)
+                self.run()
+            tick += 300
+
+
+def test_home_watches_outside_the_old_window_and_sends_when_it_opens():
+    w = _World([(400, 460)], answer=(200, {"success": True, "txHash": "0xabc"}))
+    assert w.run().startswith("claimed") and len(w.sent) == 1
+    at, _, was_open = w.sent[0]
+    assert was_open and 400 <= at < 400 + sp.WATCH_POLL_SEC
+
+
+def test_home_watch_ends_before_the_task_runs_again_and_frees_an_unsent_signature():
+    w = _World([])
+    assert w.run() == "queue-closed" and w.sent == [] and "pending" not in w.st
+    assert 1200 - 75 < w.t - W0 < 1200 and w.st["next_ts"] <= W0 + 1200      # lượt đúng 20 phút sau chạy ngay
+    assert w.polls <= 1200 // sp.WATCH_POLL_SEC + 2
+
+
+def test_home_watch_misses_no_opening_longer_than_a_minute():
+    opens = [(k * 1130, k * 1130 + 75) for k in range(1, 30)]                 # rơi vào mọi chỗ của chu kỳ, kể cả lúc giao lượt
+    w = _World(opens)
+    w.day(9.5 * 3600)
+    hit = {int(at // 1130) for at, _, _ in w.sent}
+    assert hit == set(range(1, 30)) and all(o for _, _, o in w.sent)
+
+
+def test_home_watch_keeps_sending_for_as_long_as_the_faucet_stays_open():
+    w = _World([(0, 10 ** 9)], headers={"Retry-After": "27"})
+    w.day(6 * 3600)
+    ts = [a for a, _, _ in w.sent]
+    gaps = [b - a for a, b in zip(ts, ts[1:])]
+    assert min(gaps) == 27 and max(gaps) <= 27 + 75                           # không có trần số lần; hở nhất là lúc giao lượt
+    assert len(ts) >= 6 * 3600 / 27 * 0.93
+    assert len(w.st["sent"]) <= 3600 / 27 + 1                                 # file trạng thái không phình
+
+
+def test_home_watch_waits_as_long_as_the_faucet_asks_even_across_runs():
+    w = _World([(0, 10 ** 9)], headers={"Retry-After": "900"})
+    w.day(3 * 3600)
+    ts = [a for a, _, _ in w.sent]
+    assert len(ts) >= 8 and min(b - a for a, b in zip(ts, ts[1:])) >= 900
+
+
+def test_home_watch_sends_only_while_the_faucet_is_open():
+    w = _World([(100, 220), (700, 790)], headers={"Retry-After": "27"})
+    w.run()
+    first, second = [a for a, _, _ in w.sent if a < 400], [a for a, _, _ in w.sent if a > 400]
+    assert all(o for _, _, o in w.sent) and len(first) >= 4 and len(second) >= 3
+    assert {b - a for x in (first, second) for a, b in zip(x, x[1:])} == {27.0}
+    assert len({n for _, n, _ in w.sent}) == 1                                # cùng một chữ ký
+
+
+def test_home_watch_waits_exactly_what_each_busy_answer_asks():
+    busy = {"reason": "faucet_busy", "queue": "busy"}
+    for ans, hint, gap in [((503, busy), "22", 22), ((503, busy), "36", 36), ((503, busy), "90", 90), ((503, busy), "1", 10), ((503, busy), None, 20),
+                           ((503, {"reason": "indexer_unavailable"}), "27", 27), ((502, None), None, 20)]:
+        w = _World([(0, 10 ** 9)], answer=ans, headers={"Retry-After": hint} if hint else {})
+        w.run()
+        ts = [a for a, _, _ in w.sent]
+        assert len(ts) >= 1100 // gap and {b - a for a, b in zip(ts, ts[1:])} == {float(gap)}, (ans, hint)
+
+
+def test_home_watch_rests_as_long_as_cloudflare_asks_and_logs_the_rate():
+    w = _World([(0, 10 ** 9)], headers={"Retry-After": "27"})
+    w.run()
+    n = len(w.sent)
+    w.answer, w.headers = (429, None), {"Retry-After": "3600"}
+    w.t = float(W0 + 1200)
+    assert w.run() == "edge-rate-limited:429" and len(w.sent) == n + 1
+    at = w.sent[-1][0]
+    assert any(f"{n + 1} lần trong 1 giờ" in m for m in w.logs)
+    w.answer, w.headers = (503, {"reason": "faucet_busy", "queue": "busy"}), {"Retry-After": "27"}
+    for k in range(5, 30):
+        w.t = max(w.t, float(W0 + 300 * k))
+        w.run()
+    assert w.sent[n + 1][0] >= at + 3600 and w.sent[n + 1][1] == w.sent[0][1]  # nghỉ đủ 1 giờ, vẫn chữ ký cũ
+
+
+def test_home_watch_saves_before_sending_and_keeps_the_receipt():
+    w = _World([(0, 99)], answer=(202, {"status": "pending", "receipt": "0x" + "ab" * 16}), headers={"Retry-After": "999"})
+    assert w.run() == "async-pending"
+    assert w.saves[0]["pending"] == w.sent[0][1] and len(w.saves[0]["sent"]) == 1 and "receipt" not in w.saves[0]
+    assert w.saves[1]["receipt"] == "0x" + "ab" * 16
+    assert not any("ab" * 16 in m for m in w.logs)
+
+
+def test_home_watch_ignores_a_broken_clock_in_the_saved_state():
+    w = _World([(0, 99)], answer=(200, {"success": True, "txHash": "0x1"}),
+               state={"sent": [W0 + 9e6] * 10 + ["x"], "hold_until": W0 + 9e6})
+    assert w.run().startswith("claimed") and w.sent[0][0] < 5
+
+
+def test_home_main_sends_sync_in_its_window_by_default_and_the_env_can_bring_the_watch_back(monkeypatch, tmp_path):
+    f, seen = tmp_path / "p.json", []
+    f.write_text(json.dumps(_doc()), encoding="utf-8")
+    monkeypatch.setattr(sp, "run", lambda doc, st, now, **kw: seen.append((kw["watch"], kw["window"], kw["sync"], kw["keep"])) or "x")
+    monkeypatch.delenv("FLOP_FAUCET_SYNC", raising=False)
+    monkeypatch.delenv("FLOP_FAUCET_KEEP_CLAIM", raising=False)
+    monkeypatch.delenv("FLOP_FAUCET_CLAIM_WINDOW", raising=False)
+    sp.main(["--file", str(f)])
+    monkeypatch.setenv("FLOP_FAUCET_CLAIM_WINDOW", "all")
+    monkeypatch.setenv("FLOP_FAUCET_SYNC", "off")
+    monkeypatch.setenv("FLOP_FAUCET_KEEP_CLAIM", "on")
+    sp.main(["--file", str(f)])
+    assert seen == [(False, (60, 660), True, False), (True, None, False, True)]
+
+
+# --- máy nhà gửi đồng bộ (26/12) -----------------------------------------------------------------------------------
+def _timeout_then(answers, sent):
+    """Lần gửi có câu trả lời là Exception thì ném ra (faucet giữ kết nối tới hết giờ chờ)."""
+    def post(url, body):
+        sent.append(dict(body))
+        a = answers.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return a[0], a[1], {}
+    return post
+
+
+def test_home_sync_sends_without_async_and_takes_the_direct_answer():
+    sent, st = [], {}
+    post = _post([(503, {"reason": "faucet_busy", "queue": "busy"}), (200, {"success": True, "txHash": "0x7"})], sent)
+    out = sp.run(_doc(), st, DAY0 + 20 * 3600, get=_get_async, post=post, txs_fn=lambda a: [], sleep=lambda s: None, sync=True)
+    assert out.startswith("claimed:") and len(sent) == 2 and all("async" not in b for b in sent)
+    assert sent[0]["nonce"] == sent[1]["nonce"] and "pending" not in st
+
+
+def test_home_sync_stops_when_the_money_arrives_after_a_held_connection(monkeypatch):
+    now, sent, st = DAY0 + 20 * 3600, [], {}
+    monkeypatch.setattr(sp.fac, "incoming_grants", lambda txs, a: txs)
+    arrived = lambda a: [{"ts": now + 90, "amount": 10.0}] if sent else []          # noqa: E731
+    out = sp.run(_doc(), st, now, get=_get_async, post=_timeout_then([type("ReadTimeout", (Exception,), {})()], sent), txs_fn=arrived,
+                 sleep=lambda s: None, sync=True, clock=lambda: now + 100)
+    assert out == "claimed-late" and len(sent) == 1 and st["last_ok_ts"] == now + 90
+    assert "pending" not in st and sent[0]["nonce"] in st["used"]
+
+
+def test_home_sync_retries_the_same_nonce_when_a_held_connection_paid_nothing():
+    sent, st = [], {}
+    out = sp.run(_doc(), st, DAY0 + 20 * 3600, get=_get_async, txs_fn=lambda a: [], sleep=lambda s: None, sync=True,
+                 post=_timeout_then([type("ReadTimeout", (Exception,), {})(), (200, {"success": True, "txHash": "0x8"})], sent))
+    assert out.startswith("claimed:") and len(sent) == 2 and sent[0]["nonce"] == sent[1]["nonce"]
+
+
+def test_home_sync_502_changes_signature_only_when_the_wallet_is_readable_and_unpaid():
+    now, st, s1 = DAY0 + 20 * 3600, {}, []
+    out = sp.run(_doc(), st, now, get=_get_async, post=_post([(502, None)], s1), txs_fn=lambda a: [], sleep=lambda s: None, sync=True)
+    old = s1[0]["nonce"]
+    assert out == "sync-502" and st["pending"] == old and st["next_ts"] == now + sp.RENEW_AFTER
+    doc, later = _doc(), now + 300                                      # 20:05Z: chữ ký giờ kế vừa tới giờ
+    ok = (200, {"success": True, "txHash": "0x9"})
+    blind, s2 = json.loads(json.dumps(st)), []                                      # không đọc được ví: giữ chữ ký cũ
+    sp.run(doc, blind, later, get=_get_async, post=_post([ok], s2), txs_fn=lambda a: None, sleep=lambda s: None, sync=True)
+    assert s2[0]["nonce"] == old
+    s3 = []
+    sp.run(doc, st, later, get=_get_async, post=_post([ok], s3), txs_fn=lambda a: [], sleep=lambda s: None, sync=True)
+    assert int(s3[0]["nonce"]) > int(old) and old in st["used"] and "sync_502" not in st
+
+
+def test_home_sync_timeout_then_edge_busy_moves_on_next_burst_when_the_wallet_is_unpaid():
+    now, st, s1 = DAY0 + 20 * 3600 + 5 * 60, {}, []
+    edge = (503, {"reason": "faucet_busy", "queue": "busy"})
+    sp.run(_doc(), st, now, get=_get_async, txs_fn=lambda a: [], sleep=lambda s: None, log=lambda m: None, sync=True,
+           post=_timeout_then([type("ReadTimeout", (Exception,), {})()] + [edge] * sp.TRIES, s1))
+    old = s1[0]["nonce"]
+    assert st["pending"] == old and {b["nonce"] for b in s1} == {old}
+    ok = (200, {"success": True, "txHash": "0x9"})
+    for txs, fresh in ((lambda a: [], True), (lambda a: None, False)):          # không đọc được ví: giữ chữ ký cũ
+        s2, st2 = [], {**json.loads(json.dumps(st)), "next_ts": 0}
+        sp.run(_doc(), st2, now + 3600, get=_get_async, post=_post([ok], s2), txs_fn=txs, sleep=lambda s: None, sync=True)
+        assert (int(s2[0]["nonce"]) > int(old)) is fresh and (s2[0]["nonce"] == old) is not fresh
+
+
+def test_home_sync_is_on_unless_switched_off_and_waits_long_enough(monkeypatch):
+    monkeypatch.delenv("FLOP_FAUCET_SYNC", raising=False)
+    assert sp.home_sync() is True
+    monkeypatch.setenv("FLOP_FAUCET_SYNC", "off")
+    assert sp.home_sync() is False
+    seen = {}
+
+    class R:
+        status_code, content, headers = 200, b"{}", {}
+
+        def json(self):
+            return {}
+    monkeypatch.setattr(sp.requests, "post", lambda url, **k: seen.update(k) or R())
+    sp.http_post_sync("https://x", {"a": 1})
+    assert seen["timeout"] == sp.fac.SYNC_POST_TIMEOUT == 100
+
+
+# --- giữ đơn qua 502, theo cách của kriptolia/flop-agent (27/12) ------------------------------------------------------
+EDGE = (503, {"reason": "faucet_busy", "queue": "busy"})
+TAKEN = (202, {"status": "pending", "receipt": "rcpt-SECRET"})
+
+
+class _Keep(_World):
+    """`posts(giây, lần)` / `asks(giây, lần)` = câu trả lời; `money` = giây tiền về ví (None = chưa)."""
+
+    def __init__(self, posts, asks, money=None, state=None):
+        super().__init__([(0, 10 ** 9)], state=state)
+        self.posts, self.asks_fn, self.money, self.asked = posts, asks, money, []
+
+    def post(self, url, body):
+        assert body["async"] is True
+        self.sent.append((self.t - W0, body["nonce"], True))
+        return (*self.posts(self.t - W0, len(self.sent)), {"Retry-After": "28"})
+
+    def ask(self, url, receipt):
+        assert receipt == "rcpt-SECRET"
+        self.asked.append(self.t - W0)
+        return (*self.asks_fn(self.t - W0, len(self.asked)), {"Retry-After": "28"})
+
+    def run(self):
+        def txs(addr):
+            return [_grant(int(W0 + self.money))] if self.money is not None and self.t >= W0 + self.money else []
+        return sp.run(_doc(), self.st, self.t, get=lambda u: (200, _get_async(u)[1]) if u.endswith("/chain") else self.get(u),
+                      post=self.post, txs_fn=txs,
+                      sleep=self.sleep, log=self.logs.append, clock=lambda: self.t, watch=True, keep=True, get_receipt=self.ask,
+                      spend_fn=lambda a, t: 1.0, save=lambda: self.saves.append(json.loads(json.dumps(self.st))))
+
+
+def test_home_keeps_the_same_claim_through_502_until_it_is_paid():
+    # nhận đơn ngay, rồi 502 gần 25 phút; đến lần gửi thứ 50 faucet nhận lại đúng đơn đó và trả.
+    w = _Keep(lambda t, n: TAKEN if n in (1, 50) else EDGE,
+              lambda t, n: (200, {"status": "finalized", "txHash": "0x9"}) if len(w.sent) >= 50 else (502, None))
+    outs = []
+    while not outs or not outs[-1].startswith("claimed"):
+        outs.append(w.run())
+        assert len(outs) < 5
+        w.t = max(w.t, float(w.st.get("next_ts") or 0))
+    assert len(outs) == 2 and outs[-1].startswith("claimed-async:finalized")                       # qua cả hai lượt lịch
+    assert len({n for _, n, _ in w.sent}) == 1 and len(w.sent) == 50
+    assert "receipt" not in w.st and "bare502" not in w.st and "pending" not in w.st
+    assert not any("SECRET" in m for m in w.logs)
+    gaps = [b[0] - a[0] for a, b in zip(w.sent[1:], w.sent[2:])]
+    assert min(gaps) >= 28                                                                         # không gửi sớm hơn giờ faucet hẹn
+    assert sum(b - a < sp.RECEIPT_EVERY for a, b in zip(w.asked, w.asked[1:])) <= 1                # chỉ lúc sang lượt mới
+
+
+def test_home_drops_the_claim_only_after_six_hours_of_502():
+    w = _Keep(lambda t, n: TAKEN if n == 1 else EDGE, lambda t, n: (502, None))
+    while w.t < W0 + 7 * 3600:
+        w.run()
+        w.t = max(w.t + 1, float(w.st.get("next_ts") or 0))
+    first = w.sent[0][1]
+    same = [t for t, n, _ in w.sent if n == first]
+    newer = [t for t, n, _ in w.sent if n != first]
+    assert newer and all(int(n) > int(first) for _, n, _ in w.sent if n != first)
+    assert fac.HOLD_502_SEC - 60 <= max(same) <= fac.HOLD_502_SEC + 120 and max(same) < newer[0]
+    assert first in w.st["used"] and any("bỏ đơn cũ" in m for m in w.logs)
+
+
+def test_home_pending_answers_restart_the_502_clock():
+    st = {"bare502": [W0 - fac.HOLD_502_SEC - 60, 50]}
+    assert sp.follow_receipt({**st, "receipt": "r", "pending": "1"}, W0, "u", get_receipt=lambda u, r: (502, None, {}),
+                             sleep=lambda s: None, log=lambda m: None, keep=True) is None
+    s2, ans = {**st, "receipt": "r", "pending": "1"}, iter([(202, {"status": "pending"}, {}), (502, None, {})])
+    assert sp.follow_receipt(s2, W0, "u", get_receipt=lambda u, r: next(ans), sleep=lambda s: None, log=lambda m: None, keep=True) == sp.RESEND
+    assert s2["receipt"] == "r" and s2["bare502"][1] == 1
+
+
+def test_home_holding_a_claim_stops_when_the_money_is_in_the_wallet():
+    w = _Keep(lambda t, n: TAKEN if n == 1 else EDGE, lambda t, n: (502, None), money=300)
+    assert w.run() == "claimed-late"
+    assert w.t - W0 < 420 and "receipt" not in w.st and "pending" not in w.st and w.sent[0][1] in w.st["used"]
+
+
+def test_home_holding_a_claim_other_answers():
+    # 5xx / mất mạng khi hỏi biên nhận, "faucet_busy" không kèm queue: vẫn giữ đơn; 409 / từ chối: bỏ cả biên nhận.
+    def boom(u, r):
+        raise OSError("mạng")
+    for g in (boom, lambda u, r: (503, {"queue": "busy"}, {}), lambda u, r: (500, None, {})):
+        st = {"receipt": "r", "pending": "1"}
+        assert sp.follow_receipt(st, W0, "u", get_receipt=g, sleep=lambda s: None, log=lambda m: None, keep=True) == sp.RESEND
+        assert st == {"receipt": "r", "pending": "1"}
+    w = _Keep(lambda t, n: TAKEN if n == 1 else (503, {"reason": "faucet_busy"}) if n < 6 else (409, {"reason": "nonce_reused"}),
+              lambda t, n: (502, None))
+    assert w.run() == "nonce-reused-next-signature"
+    assert len(w.sent) == 6 and len({n for _, n, _ in w.sent}) == 1 and not {"receipt", "pending", "bare502"} & set(w.st)
+    w = _Keep(lambda t, n: TAKEN if n == 1 else (429, {"reason": "ip_cooldown"}), lambda t, n: (502, None))
+    assert w.run() == "rate-limited-keep-claim:429" and w.st["receipt"] and w.st["pending"] == w.sent[0][1]
+    assert w.st["next_ts"] >= w.t + sp.EDGE_LIMIT_WAIT - 1
+
+
+def test_home_gives_up_a_claim_that_stays_pending_for_too_long():
+    w = _Keep(lambda t, n: TAKEN, lambda t, n: (202, {"status": "pending"}))
+    while w.t < W0 + 20 * 3600:
+        w.run()
+        w.t = max(w.t + 1, float(w.st.get("next_ts") or 0))
+    first = w.sent[0][1]
+    last, newer = max(t for t, n, _ in w.sent if n == first), min(t for t, n, _ in w.sent if n != first)
+    born = int(first) // 1000 - W0
+    assert last <= born + fac.KEEP_NONCE_AGE + sp.WATCH_SEC and born + fac.KEEP_NONCE_AGE < newer + 1 and newer < born + fac.KEEP_NONCE_AGE + sp.WATCH_SEC + 900
+
+
+# --- hai làn dùng chung một đơn (28/12) --------------------------------------------------------------------------------
+G0 = DAY0 + 20 * 3600 + 240                                 # một khung :04 của bộ chữ ký thật (mỗi 20 phút)
+
+
+def _doc20():
+    return ps.build(KEY, ADDR, GEN, [G0 + k * 1200 for k in range(-60, 60)])
+
+
+def _busy_then(answers, sent):
+    it = iter(answers)
+
+    def post(url, body):
+        sent.append(body["nonce"])
+        st, d = next(it, EDGE)
+        return st, d, {"Retry-After": "28"}
+    return post
+
+
+def _home(st, now, answers, sent, grant=None, **kw):
+    t = [now]
+    return sp.run(_doc20(), st, now, get=_get_async, post=_busy_then(answers, sent), txs_fn=lambda a: [_grant(grant)] if grant else [],
+                  sleep=lambda s: t.__setitem__(0, t[0] + s), clock=lambda: t[0], log=lambda m: None, watch=True, keep=True,
+                  get_receipt=lambda u, r: (502, None, {}), spend_fn=lambda a, x: 1.0, **kw)
+
+
+def test_both_lanes_choose_the_same_claim(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_KEEP_CLAIM", "on")
+    for grant in (None, G0 - 7000, G0 - 40000):
+        home, gh = [], []
+        _home({}, G0 + 100, [], home, grant=grant)
+        fac.run_step({}, KEY, ADDR, G0 + 2500, _get_async, lambda u, b: gh.append(b["nonce"]) or (*EDGE, {}),
+                     grants_fn=lambda a: [_grant(grant)] if grant else [], http_get_receipt=lambda u, r: (502, None, {}))
+        assert len(set(home)) == 1 and set(gh) == set(home)
+
+
+def test_home_takes_over_the_github_claim_on_409():
+    theirs, sent = str(G0 * 1000), []
+    mine = str((G0 - 1200) * 1000)
+    r409 = (409, {"reason": "nonce_reused", "error": f"sign a nonce greater than {theirs}"})
+    st = {"pending": mine, "receipt": "r"}
+    assert _home(st, G0 + 100, [r409, TAKEN], sent) == "busy-retry-later"
+    assert sent[0] == mine and set(sent[1:]) == {theirs} and st["pending"] == theirs and st["receipt"] == TAKEN[1]["receipt"]
+    # số không thuộc bộ chữ ký (đơn kiểu cũ của GitHub): như trước, đợi chữ ký cao hơn
+    st = {"pending": mine, "receipt": "r"}
+    odd = (409, {"reason": "nonce_reused", "error": f"sign a nonce greater than {int(theirs) + 7}"})
+    assert _home(st, G0 + 100, [odd], []) == "nonce-reused-next-signature" and "pending" not in st
+
+
+def test_two_lanes_never_kill_each_others_claim_for_five_hours_of_502(monkeypatch):
+    """Faucet giả: nhớ số cao nhất đã nhận, số thấp hơn -> 409; phần lớn lần gửi bị báo đầy; hỏi biên nhận luôn 502."""
+    monkeypatch.setenv("FLOP_FAUCET_KEEP_CLAIM", "on")
+    monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", "30")
+    top, n, codes, taken = [0], [0], [], set()
+
+    def post(url, body):
+        n[0] += 1
+        if n[0] % 17:
+            return (*EDGE, {"Retry-After": "28"})
+        x = int(body["nonce"])
+        codes.append(409 if x < top[0] else 202)
+        if x < top[0]:
+            return 409, {"reason": "nonce_reused", "error": f"sign a nonce greater than {top[0]}"}, {}
+        top[0] = x
+        taken.add(x)
+        return 202, {"status": "pending", "receipt": "rcpt"}, {"Retry-After": "28"}
+
+    home, gh, grant = {}, {"nonce": str((G0 - 9000) * 1000 + 7)}, G0 - 7000             # GitHub đang giữ một đơn kiểu cũ
+    kw = dict(get=_get_async, post=post, log=lambda m: None, spend_fn=lambda a, x: 1.0, get_receipt=lambda u, r: (502, None, {}))
+    for k in range(15):
+        now = G0 + 60 + k * 1200
+        t = [now]
+        sp.run(_doc20(), home, now, txs_fn=lambda a: [_grant(grant)], sleep=lambda s: t.__setitem__(0, t[0] + s), clock=lambda: t[0],
+               watch=True, keep=True, **kw)
+        gh, _, _ = fac.run_step({**gh, "next_ts": 0}, KEY, ADDR, now + 600, _get_async, post, grants_fn=lambda a: [_grant(grant)],
+                                http_get_receipt=lambda u, r: (502, None, {}), sleep=lambda s: None, log=lambda m: None)
+    assert codes.count(202) > 10 and codes.count(409) <= 1                               # chỉ đơn kiểu cũ bị từ chối
+    assert len(taken) == 1 and gh["nonce"] == home["pending"] == str(top[0])
