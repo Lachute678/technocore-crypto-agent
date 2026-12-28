@@ -4711,13 +4711,16 @@ def test_turns_patch_inserts_one_call_or_leaves_the_file_alone(tmp_path):
     fd.write_turns(str(tmp_path), ["p2"], 1700)
     f = tmp_path / "direct-session.js"
     src = ('    const rt = runtime ?? await createDirectSessionRuntime(options);\n    const identity = 1;\n'
-           'a\n        let settlement;\n        stage = "settlement";\nb\n')
+           'a\n        let settlement;\n        stage = "settlement";\nb\n'
+           '        try {\n            if (session && session.turnsVerified() > 0) {\n')
     f.write_bytes(src.encode())
     run = lambda: subprocess.run([_NODE, str(tmp_path / "turns.mjs"), "patch", str(f)], capture_output=True).returncode
     assert run() == 0
     out = f.read_text(encoding="utf-8")
     assert out.count("extraTurns(") == 1 and out.index("extraTurns(") < out.index("let settlement;")
     assert out.count(".steady(runtime ?? await createDirectSessionRuntime(options));") == 1
+    assert out.count('throw failed("no turn verified: "') == 1
+    assert out.index("no turn verified") < out.index("if (session && session.turnsVerified() > 0) {")
     f.write_text("khac\n", encoding="utf-8")
     assert run() != 0 and f.read_text(encoding="utf-8") == "khac\n"
 
@@ -4770,7 +4773,7 @@ def test_session_pays_the_best_rung_and_passes_it_to_the_container(monkeypatch):
 
 def test_poor_rungs_wait_without_penalising_the_miner(monkeypatch):
     _rung_env(monkeypatch)
-    monkeypatch.setenv("FLOP_DIRECT_MIN_VOUCHER_PER_FLOP", "0.012")   # đã nhân tỉ lệ trả kênh (chưa rõ = 0.5)
+    monkeypatch.setenv("FLOP_DIRECT_MIN_VOUCHER_PER_FLOP", "0.009")   # đã nhân tỉ lệ trả kênh (chưa rõ = 0.5)
     cli, st = CLI(), {}
     r = step(st, cli, offers=[_rung(4.9, 2), _rung(12, 9)])
     assert r["outcome"] == "no_offer" and "chờ giá tốt hơn" in r["reason"] and cli.sessions() == []
@@ -4796,6 +4799,45 @@ console.log(JSON.stringify((await steady(rt).offers()).map((x) => [Number(x.offe
     r = subprocess.run([_NODE, str(tmp_path / "o.mjs")], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout) == [[1024, 1800], [64, 1200]]
+
+
+@pytest.mark.skipif(not _NODE, reason="cần node")
+def test_container_waits_for_the_next_offer_and_does_not_always_take_the_first(tmp_path):
+    fd.write_turns(str(tmp_path), ["p2"], 1700, pick={"minEscrow": str(10 ** 18), "turns": 1024, "duration": 2400, "need": 40})
+    (tmp_path / "w.mjs").write_text("""import { steady, pickOffers } from "./turns.mjs";
+const o = (n) => ({ offer: { minEscrow: 10n ** 18n, maxTurns: 1024, maxDuration: 2400n, nonce: n } });
+let clock = 0, polls = 0; const env = { now: () => clock, sleep: async (ms) => { clock += ms; } };
+const rt = steady({ offers: async () => (++polls < 5 ? [] : [o(1)]), snapshot: 0, close: 0 }, env);
+const found = (await rt.offers()).length, at = polls;
+const none = steady({ offers: async () => [], snapshot: 0, close: 0 }, env); clock = 0;
+const empty = (await none.offers()).length, waited = clock;
+const pick = { minEscrow: String(10n ** 18n), turns: 1024, duration: 2400, need: 40 };
+const seq = [0.9, 0.1]; const first = pickOffers([o(1), o(2)], pick, () => seq.shift())[0].offer.nonce;
+console.log(JSON.stringify({ found, at, empty, waited, first }));
+""", encoding="utf-8")
+    r = subprocess.run([_NODE, str(tmp_path / "w.mjs")], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == {"found": 1, "at": 5, "empty": 0, "waited": 90_000, "first": 2}
+
+
+def test_an_offer_that_outlives_the_run_is_used_without_a_longer_session(monkeypatch):
+    # 28/12: miner trả tốt nhất ký offer 2400 khối (~88 phút); trước đây bị loại vì CLI phải sống tới hết hạn kênh.
+    _rung_env(monkeypatch)
+    monkeypatch.setenv("FLOP_DIRECT_TIMEOUT_SEC", "2300")
+    cli = CLI()
+    r = step({}, cli, offers=[_rung(10, 1024, 2400)], deadline=time.time() + 2700, clock=time.time)
+    assert r["outcome"] == "opened"
+    assert cli.sessions()[0]["timeout"] < 2400
+
+
+def test_a_failed_first_turn_keeps_the_channel_for_a_later_refund_and_names_the_reason(monkeypatch):
+    _rung_env(monkeypatch)
+    err = json.dumps({"ok": False, "message": "no turn verified: turn request failed (504)", "channel": CH2})
+    st, logs = {}, []
+    r = step(st, CLI(session=(1, "", err)), offers=[_rung(10, 1024, 2400)], log=logs.append)
+    assert r["outcome"] == "error" and any("no turn verified: turn request failed (504)" in m for m in logs)
+    assert [p["channel"] for p in st[fd.KEY]["pending"]] == [CH2]
+    assert not mst(st).get("unknown_until")
 
 
 def test_small_offers_are_escrowed_for_the_work_they_will_carry():
@@ -4887,5 +4929,5 @@ def test_setting_the_open_tip_clears_the_breaker_and_retries_stuck_channels(monk
     monkeypatch.setenv("FLOP_DIRECT_OPEN_TIP", "0.2")
     step(st, cli, explorer=exp, now=NOW + 120)
     g = st[fd.KEY]
-    assert g["image"] == fd.DEFAULT_IMAGE + "#tip0.2e32cap" and g.get("wait_why") != "fail breaker"
+    assert g["image"] == fd.DEFAULT_IMAGE + "#tip0.2e32cap2" and g.get("wait_why") != "fail breaker"
     assert [p for p in g["pending"] if p["channel"] == CH2][0]["rec_tx"] == "0x" + "ab" * 32

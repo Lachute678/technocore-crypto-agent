@@ -625,13 +625,16 @@ def turn_gn(tokens: float) -> float:
     return 29.5 * tokens + 0.0004096 * tokens * tokens
 
 
+BLOCK_SEC = 2.2                      # đo 28/12: 1155 khối trong 2554 giây
+
+
 def best_rung(rows, miner: str, model_hash, *, escrow_max, fee, turns: int, turn_tokens: float, cap, timeout: float,
               max_duration=None, floor=Decimal(0), chance: float = 1.0):
     """Offer spot của `miner` cho nhiều voucher nhất mỗi FLOP -> {escrow, min_escrow Decimal, turns, duration, voucher, rate} | None.
     Voucher = min(chi đã settle, 2e-8 x G_n) và biểu phí của chuỗi (2e-8 FLOP/G_n) không được vượt escrow: offer 0.5 FLOP vẫn
     cọc đủ cho phần việc dự kiến, và ít nhất `floor` (faucet nạp lại 2 x escrow đã chi). `chance`: tỉ lệ miner trả kênh.
-    `escrow_max`: mức cọc trả được. `timeout`: giây CLI được chạy (phần chờ công suất tính theo block 2 giây).
-    `max_duration`: bỏ offer dài hơn chừng này (lượt không đủ giờ chờ hết hạn kênh)."""
+    `escrow_max`: mức cọc trả được. `timeout`: giây CLI được chạy (phần chờ công suất tính theo block BLOCK_SEC giây).
+    `max_duration`: bỏ offer dài hơn chừng này (None = nhận mọi thời hạn)."""
     best = None
     for row in rows or []:
         o = row.get("offer") if isinstance(row, dict) else None
@@ -647,7 +650,7 @@ def best_rung(rows, miner: str, model_hash, *, escrow_max, fee, turns: int, turn
         if (esc is None or max(esc, floor) > escrow_max or n < 1 or dur <= WINDOW_MARGIN_BLOCKS
                 or (max_duration and dur > max_duration)):
             continue
-        blocks = max(0.0, min(dur - WINDOW_MARGIN_BLOCKS, (max(timeout, dur + MAXDUR_MARGIN_SEC) - 150) / 2))
+        blocks = max(0.0, min(dur - WINDOW_MARGIN_BLOCKS, (timeout - 150) / BLOCK_SEC))
         v = min(min(n, turns) * turn_gn(turn_tokens),
                 float(cap or RUNG_DEFAULT_CAP) * RUNG_CAP_USE * blocks) * VOUCHER_PER_GN
         # Dư 25%: miner nhanh hơn dự kiến thì không phải dừng sớm vì hết escrow.
@@ -1020,6 +1023,9 @@ def open_tip_raw() -> int:
 # ghi vào /work rồi chèn MỘT lời gọi vào direct-session.js của SDK (bản sao tạm trong container --rm), ngay trước bước tất
 # toán: mọi kiểm tra biên nhận, tất toán và hoàn tiền vẫn là của SDK. Không khớp chỗ chèn -> chạy một lượt như cũ.
 # Một lượt phụ hỏng thì dừng thêm lượt và tất toán phần đã kiểm chứng.
+# LƯỢT ĐẦU HỎNG (28/12, kênh 0x1969bc4282): SDK im lặng chờ hết hạn kênh (~40 phút) để hoàn 1.3 FLOP với phí 1.6 FLOP, rồi bị
+# ngắt vì quá giờ nên mất luôn lý do. Nay thoát ngay kèm lý do; kênh vào danh sách chờ, agent tự hoàn khi phí xuống. Nhờ vậy
+# phiên không phải sống tới hết hạn kênh, dùng được offer dài (2400-3600 khối) của các miner trả tốt nhất.
 # RPC RỚT GIỮA PHIÊN (23/12 09:05-09:40 VN): SDK đọc chain một lần, "WebSocket is not connected" là bỏ phiên, và bước khôi phục
 # chạy ngay lúc còn mất kết nối cũng hỏng -> 2 kênh đã làm việc nằm khoá 12 FLOP. `steady` bọc hai hàm đọc chain của phiên:
 # thử lại tới RETRY_MS trong lúc polkadot-js tự nối lại. Chỉ đọc; `close` chỉ thử lại khi CHƯA gửi gì cho miner.
@@ -1032,21 +1038,28 @@ const CALL = `        await (await import("/work/turns.mjs")).extraTurns({ sessi
   + ` pricePerGn: opened.pricePerGn, maxFlop: options.maxFlop, limit: signed ? signed.offer.maxTurns : 1, forceSettlePayable });\n`;
 const RT = `    const rt = runtime ?? await createDirectSessionRuntime(options);\n    const identity`;
 const STEADY = `    const rt = (await import("/work/turns.mjs")).steady(runtime ?? await createDirectSessionRuntime(options));\n    const identity`;
+const EXIT = `        try {\n            if (session && session.turnsVerified() > 0) {\n`;
+const LEAVE = `        if (!(session && session.turnsVerified() > 0)) {\n`
+  + `            throw failed("no turn verified: " + (cause instanceof Error ? cause.message : String(cause)), cause);\n        }\n`;
 export function patch(file) {
   const src = readFileSync(file, "utf8");
-  if (src.split(ANCHOR).length !== 2 || src.split(RT).length !== 2) throw new Error("anchor not found");
-  writeFileSync(file, src.replace(ANCHOR, () => CALL + ANCHOR).replace(RT, () => STEADY));
+  if ([ANCHOR, RT, EXIT].some((a) => src.split(a).length !== 2)) throw new Error("anchor not found");
+  writeFileSync(file, src.replace(ANCHOR, () => CALL + ANCHOR).replace(RT, () => STEADY).replace(EXIT, () => LEAVE + EXIT));
 }
 const log = (m) => process.stderr.write(`[turns] ${m}\n`);
 const RETRY_MS = 180_000;
 const WINDOW_MARGIN = 240n;
+const OFFER_WAIT_MS = 90_000;
 // The SDK takes the first offer that fits the escrow. Keep only offers with at least the turns the agent sized for.
-export function pickOffers(offers, pick) {
+// An offer is single-use: among equal ones pick at random, so agents that read the same list do not all take the first.
+export function pickOffers(offers, pick, random = Math.random) {
   if (!pick) return offers;
   const same = ({ offer: o }) => String(o.minEscrow) === String(pick.minEscrow) && Number(o.maxTurns) === pick.turns
     && Number(o.maxDuration) === pick.duration ? 1 : 0;
   return offers.filter(({ offer: o }) => Number(o.maxTurns) >= pick.need && Number(o.maxDuration) <= pick.duration)
-    .sort((a, b) => same(b) - same(a) || Number(b.offer.maxDuration) - Number(a.offer.maxDuration));
+    .map((x) => [x, random()])
+    .sort(([a, i], [b, j]) => same(b) - same(a) || Number(b.offer.maxDuration) - Number(a.offer.maxDuration) || i - j)
+    .map(([x]) => x);
 }
 const readCfg = () => { try { return JSON.parse(readFileSync(new URL("./turns.json", import.meta.url), "utf8")); } catch { return {}; } };
 // Retry chain reads while the RPC socket reconnects. Nothing here signs or submits a transaction.
@@ -1066,7 +1079,15 @@ export function steady(rt, { now = Date.now, sleep = (ms) => new Promise((r) => 
     }
   };
   const { snapshot, close, offers } = rt;
-  if (offers) rt.offers = async (identity) => pickOffers(await offers(identity), cfg.pick);
+  // Cheap offers are taken within a minute or two; the miner signs the next one soon after.
+  if (offers) rt.offers = async (identity) => {
+    const start = now();
+    for (;;) {
+      const found = pickOffers(await offers(identity), cfg.pick);
+      if (found.length || !cfg.pick || now() - start >= OFFER_WAIT_MS) return found;
+      await sleep(3000);
+    }
+  };
   const bounded = (id) => {
     let timer;
     const late = new Promise((_, no) => { timer = setTimeout(() => no(new Error("chain read timed out")), callMs); });
@@ -1081,6 +1102,7 @@ export async function extraTurns(c, cfg = JSON.parse(readFileSync(new URL("./tur
   uptime = () => process.uptime()) {
   const limit = Math.min(cfg.prompts.length + 1, Number(c.limit));
   let done = 1, biggest = c.receipt.gN, longest = 0, why = "limit";
+  log(`turn 1 verified, G_n ${biggest}, ${Math.round(uptime())} s after start`);
   try {
     for (; done < limit; done++) {
       const { block, channel } = await c.rt.snapshot(c.channelId);
@@ -1090,7 +1112,7 @@ export async function extraTurns(c, cfg = JSON.parse(readFileSync(new URL("./tur
       const up = uptime();
       if (up + longest * 1.25 >= cfg.serveSec) { why = "time"; break; }
       // The pallet settles at most cap x elapsed blocks: never verify work that could not settle in time.
-      const byClock = block - channel.openedAt + BigInt(Math.max(0, Math.floor((cfg.settleSec - up) / 2)));
+      const byClock = block - channel.openedAt + BigInt(Math.max(0, Math.floor((cfg.settleSec - up) / 2.2)));
       const byChain = channel.maxDuration - WINDOW_MARGIN;
       if (c.session.aggregateGn() + biggest > cap * (byClock < byChain ? byClock : byChain)) { why = "capacity"; break; }
       // A turn that ends too late cannot be closed inside the channel's window.
@@ -2116,8 +2138,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     image_now = _env("FLOP_DIRECT_IMAGE") or DEFAULT_IMAGE
     # Tip (FLOP_DIRECT_OPEN_TIP) cũng vậy: phiên hỏng vì giao dịch không vào khối không còn ý nghĩa khi đã trả tip.
     # "cap": từ 28/12 agent tự bỏ qua miner hết chỗ (miner_capacity_reason) -> các lần hỏng vì lý do đó cũng hết ý nghĩa.
+    # "cap2": lượt đầu hỏng thì thoát ngay thay vì chờ tới quá giờ.
     client_now = (image_now + (f"#fee{cli_fee_ceiling()}x" if cli_fee_ceiling() else "")
-                  + (f"#tip{_flop_str(open_tip())}e{TX_ERA_BLOCKS}cap" if open_tip() else ""))
+                  + (f"#tip{_flop_str(open_tip())}e{TX_ERA_BLOCKS}cap2" if open_tip() else ""))
     if g.get("image") != client_now:
         cleared = 0
         g.pop("fail_run", None)
@@ -2961,7 +2984,6 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         if left0 is not None:
             room.append(left0)
         rpc0 = rpc_timeout_ms() // 1000
-        dur_max = None if deadline is None else int(deadline - clock()) - MAXDUR_MARGIN_SEC - rpc0 - IMPORT_RESERVE_SEC - 90
         for m in rr:
             if blocked(m):
                 continue
@@ -2981,7 +3003,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             chance = max(1, rate_tier(st_m.get("rate")) + rate_tier(own_rate(st_m, now))) / 20
             rungs[k] = best_rung(offer_cache[k][1], m["miner"], m["model_hash"], escrow_max=min(room), fee=fee_est or 0,
                                  turns=cfg["turns"], turn_tokens=cfg["context_bytes"] / TURN_BYTES_PER_TOKEN + cfg["max_tokens"],
-                                 cap=cap_m, timeout=cfg["timeout"] + rpc0, max_duration=dur_max,
+                                 cap=cap_m, timeout=cfg["timeout"] + rpc0,
                                  floor=cfg["min_escrow"], chance=chance)
         top = max((r["rate"] for r in rungs.values() if r), default=0.0)
 
@@ -3086,7 +3108,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                         break                                          # miner đã xếp theo voucher/FLOP
                     max_flop = _flop_str(rung["escrow"])
                     info = {**info, "min_escrow": rung["min_escrow"], "max_duration": rung["duration"]}
-                if info["max_duration"]:
+                if info["max_duration"] and rung is None:     # nhiều lượt: hỏng thì thoát ngay, không chờ hết hạn kênh
                     sess_timeout = max(sess_timeout, int(info["max_duration"]) + MAXDUR_MARGIN_SEC + rpc_s)
                 esc = _flop_str(info["min_escrow"])
                 offer_ok = True
