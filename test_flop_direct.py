@@ -4887,5 +4887,5 @@ def test_setting_the_open_tip_clears_the_breaker_and_retries_stuck_channels(monk
     monkeypatch.setenv("FLOP_DIRECT_OPEN_TIP", "0.2")
     step(st, cli, explorer=exp, now=NOW + 120)
     g = st[fd.KEY]
-    assert g["image"] == fd.DEFAULT_IMAGE + "#tip0.2e32" and g.get("wait_why") != "fail breaker"
+    assert g["image"] == fd.DEFAULT_IMAGE + "#tip0.2e32cap" and g.get("wait_why") != "fail breaker"
     assert [p for p in g["pending"] if p["channel"] == CH2][0]["rec_tx"] == "0x" + "ab" * 32

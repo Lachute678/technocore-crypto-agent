@@ -2115,8 +2115,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     # không còn ý nghĩa -> xoá như đổi image, kể cả chuỗi lỗi liền của cầu dao (không thì 1 lỗi sau đó ngắt lại 24h).
     image_now = _env("FLOP_DIRECT_IMAGE") or DEFAULT_IMAGE
     # Tip (FLOP_DIRECT_OPEN_TIP) cũng vậy: phiên hỏng vì giao dịch không vào khối không còn ý nghĩa khi đã trả tip.
+    # "cap": từ 28/12 agent tự bỏ qua miner hết chỗ (miner_capacity_reason) -> các lần hỏng vì lý do đó cũng hết ý nghĩa.
     client_now = (image_now + (f"#fee{cli_fee_ceiling()}x" if cli_fee_ceiling() else "")
-                  + (f"#tip{_flop_str(open_tip())}e{TX_ERA_BLOCKS}" if open_tip() else ""))
+                  + (f"#tip{_flop_str(open_tip())}e{TX_ERA_BLOCKS}cap" if open_tip() else ""))
     if g.get("image") != client_now:
         cleared = 0
         g.pop("fail_run", None)
