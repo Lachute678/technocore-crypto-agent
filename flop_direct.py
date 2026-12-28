@@ -2189,8 +2189,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     # Tip (FLOP_DIRECT_OPEN_TIP) cũng vậy: phiên hỏng vì giao dịch không vào khối không còn ý nghĩa khi đã trả tip.
     # "cap": từ 28/12 agent tự bỏ qua miner hết chỗ (miner_capacity_reason) -> các lần hỏng vì lý do đó cũng hết ý nghĩa.
     # "cap2": lượt đầu hỏng thì thoát ngay thay vì chờ tới quá giờ.
+    # "cap3": dừng thêm lượt theo số bằng chứng trên chain, chừa 500 khối để chốt -> lỗi "settlement outcome unknown" của cách cũ hết ý nghĩa.
     client_now = (image_now + (f"#fee{cli_fee_ceiling()}x" if cli_fee_ceiling() else "")
-                  + (f"#tip{_flop_str(open_tip())}e{TX_ERA_BLOCKS}cap2" if open_tip() else ""))
+                  + (f"#tip{_flop_str(open_tip())}e{TX_ERA_BLOCKS}cap3" if open_tip() else ""))
     if g.get("image") != client_now:
         cleared = 0
         g.pop("fail_run", None)
