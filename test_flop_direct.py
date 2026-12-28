@@ -4769,6 +4769,7 @@ def test_session_pays_the_best_rung_and_passes_it_to_the_container(monkeypatch):
     cmd = cli.sessions()[0]["cmd"]
     assert cmd[cmd.index("--max-flop") + 1] == "10" and cmd[-1] == "offer"
     assert got["pick"] == {"minEscrow": str(10 ** 19), "turns": 1024, "duration": 1800, "need": 20}
+    assert got["rpc"] == "https://testnet.flop.network"
 
 
 def test_poor_rungs_wait_without_penalising_the_miner(monkeypatch):
@@ -4818,6 +4819,21 @@ console.log(JSON.stringify({ found, at, empty, waited, first }));
     r = subprocess.run([_NODE, str(tmp_path / "w.mjs")], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout) == {"found": 1, "at": 5, "empty": 0, "waited": 90_000, "first": 2}
+
+
+@pytest.mark.skipif(not _NODE, reason="cần node")
+def test_container_skips_offers_that_another_agent_is_already_opening(tmp_path):
+    fd.write_turns(str(tmp_path), ["p2"], 1700, rpc="https://rpc.example")
+    assert json.loads((tmp_path / "turns.json").read_text(encoding="utf-8"))["rpc"] == "https://rpc.example"
+    (tmp_path / "u.mjs").write_text("""import { untaken } from "./turns.mjs";
+const o = (n) => ({ n, minerSignature: new Uint8Array(64).fill(n) }), all = [o(0xab), o(0xcd)];
+const pool = (p) => async () => ({ json: async () => p }), ids = async (...a) => (await untaken(all, ...a)).map((x) => x.n);
+console.log(JSON.stringify([await ids("u", pool({ result: ["0x84" + "AB".repeat(64) + "00"] })), await ids("u", pool({ error: 1 })),
+  await ids("u", async () => { throw new Error("down"); }), await ids("")]));
+""", encoding="utf-8")
+    r = subprocess.run([_NODE, str(tmp_path / "u.mjs")], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == [[0xcd], [0xab, 0xcd], [0xab, 0xcd], [0xab, 0xcd]]
 
 
 def test_an_offer_that_outlives_the_run_is_used_without_a_longer_session(monkeypatch):
@@ -4910,7 +4926,7 @@ def test_open_tip_patches_the_sdk_signer_then_runs_the_cli(monkeypatch, tmp_path
     script = cmd[i + 4].replace("exec node", "exec echo")
     r = subprocess.run([sh, "-c", script, "flop", "session", "run"], cwd=tmp_path, capture_output=True, text=True)
     assert r.stdout.split() == ["dist/cli.js", "session", "run"] and not r.stderr
-    assert '        : tx.signAndSend(account, { tip: "200000000000000000", era: 32 }, callback);' in signer.read_text()
+    assert '        : tx.signAndSend(account, { tip: "200000000000000000", era: 16 }, callback);' in signer.read_text()
     signer.write_text("changed")                              # image đổi bố cục: vẫn chạy CLI, báo stderr
     r = subprocess.run([sh, "-c", script, "flop", "session", "run"], cwd=tmp_path, capture_output=True, text=True)
     assert r.returncode == 0 and r.stdout.split() == ["dist/cli.js", "session", "run"] and "[tip]" in r.stderr
@@ -4929,5 +4945,5 @@ def test_setting_the_open_tip_clears_the_breaker_and_retries_stuck_channels(monk
     monkeypatch.setenv("FLOP_DIRECT_OPEN_TIP", "0.2")
     step(st, cli, explorer=exp, now=NOW + 120)
     g = st[fd.KEY]
-    assert g["image"] == fd.DEFAULT_IMAGE + "#tip0.2e32cap2" and g.get("wait_why") != "fail breaker"
+    assert g["image"] == fd.DEFAULT_IMAGE + "#tip0.2e16cap2" and g.get("wait_why") != "fail breaker"
     assert [p for p in g["pending"] if p["channel"] == CH2][0]["rec_tx"] == "0x" + "ab" * 32

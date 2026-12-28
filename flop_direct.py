@@ -1000,10 +1000,12 @@ def cli_fee_ceiling() -> int:
 # Tip không hoàn lại, kể cả khi giao dịch hỏng.
 # HẠN NGẮN đi kèm tip: từ ~0.07 FLOP tip, độ ưu tiên của mọi giao dịch chạm trần u64 nên bằng nhau, và hàng chờ lấy giao dịch HẾT HẠN
 # SỚM NHẤT trước. Đo 28/12, 24 khối: còn <= 16 khối vào 669/824, <= 32 vào 101/226, nhiều hơn 0/508. polkadot-js mặc định 512 khối ->
-# lệnh có tip 0.2 vẫn nằm chờ tới hết hạn. Ký hạn 32 khối; không vào kịp thì hết hiệu lực, lượt sau ký lại cùng nonce.
+# lệnh có tip 0.2 vẫn nằm chờ tới hết hạn. Ký hạn ngắn; không vào kịp thì hết hiệu lực, lượt sau ký lại cùng nonce.
 CLI_SIGNER_JS = "node_modules/@flop-labs/sdk/dist/transaction-signer.js"
 OPEN_TIP_MAX = Decimal("0.5")
-TX_ERA_BLOCKS = 32
+# Đo lại 28/12 trưa: lệnh chỉ vào khối trong ~4 khối CUỐI trước khi hết hạn (679/1034), còn xa hơn thì gần như không (52/5000). Hạn 32 khối = chờ ~60
+# giây, đủ để agent khác lấy mất offer (OfferNonceUsed, vẫn mất 1.27 FLOP phí, hai lần trong 28/12). 16 khối: ~20-25 giây.
+TX_ERA_BLOCKS = 16
 
 
 def open_tip() -> Decimal:
@@ -1061,6 +1063,19 @@ export function pickOffers(offers, pick, random = Math.random) {
     .sort(([a, i], [b, j]) => same(b) - same(a) || Number(b.offer.maxDuration) - Number(a.offer.maxDuration) || i - j)
     .map(([x]) => x);
 }
+// An offer another agent is already opening shows up in the transaction pool, with the miner's signature in the call.
+// Racing for it only burns the fee. If the pool cannot be read, keep every offer: the chain still decides.
+export async function untaken(offers, rpc, get = fetch) {
+  if (!rpc || !offers.length) return offers;
+  try {
+    const r = await get(rpc, { method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(15_000),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "author_pendingExtrinsics", params: [] }) });
+    const pool = (await r.json()).result.join(" ").toLowerCase();
+    const left = offers.filter((x) => !pool.includes(Buffer.from(x.minerSignature).toString("hex")));
+    if (left.length < offers.length) log(`skipped ${offers.length - left.length} offers already being opened by others`);
+    return left;
+  } catch (e) { log(`pool not read: ${String(e?.message ?? e).slice(0, 100)}`); return offers; }
+}
 const readCfg = () => { try { return JSON.parse(readFileSync(new URL("./turns.json", import.meta.url), "utf8")); } catch { return {}; } };
 // Retry chain reads while the RPC socket reconnects. Nothing here signs or submits a transaction.
 export function steady(rt, { now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), callMs = 45_000, cfg = readCfg() } = {}) {
@@ -1083,7 +1098,7 @@ export function steady(rt, { now = Date.now, sleep = (ms) => new Promise((r) => 
   if (offers) rt.offers = async (identity) => {
     const start = now();
     for (;;) {
-      const found = pickOffers(await offers(identity), cfg.pick);
+      const found = await untaken(pickOffers(await offers(identity), cfg.pick), cfg.rpc);
       if (found.length || !cfg.pick || now() - start >= OFFER_WAIT_MS) return found;
       await sleep(3000);
     }
@@ -1144,13 +1159,13 @@ if (process.argv[2] === "patch") patch(process.argv[3]);
 """
 
 
-def write_turns(workdir: str, prompts: list, timeout: int, pick: dict = None) -> None:
+def write_turns(workdir: str, prompts: list, timeout: int, pick: dict = None, rpc: str = "") -> None:
     """Ghi turns.mjs + turns.json (đề của các lượt 2..N, bậc offer đã chọn) cho container. Mốc giờ tính từ lúc CLI khởi động."""
     with open(os.path.join(workdir, "turns.mjs"), "w", encoding="utf-8", newline="\n") as f:
         f.write(TURNS_JS)
     with open(os.path.join(workdir, "turns.json"), "w", encoding="utf-8") as f:
         json.dump({"prompts": prompts, "serveSec": timeout - TURNS_SETTLE_RESERVE_SEC, "settleSec": timeout - 150,
-                   "pick": pick}, f)
+                   "pick": pick, "rpc": rpc}, f)
 
 
 def cli_command(workdir: str, env_names, name: str = None, turns: bool = False) -> tuple:
@@ -3309,7 +3324,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                 write_turns(work, [build_prompt(plist[(p_idx + k) % len(plist)], p_idx + k, ctx)
                                    for k in range(1, n_turns)], int(sess_timeout),
                             pick={"minEscrow": str(int(rung["min_escrow"] * 10 ** 18)), "turns": rung["turns"],
-                                  "duration": rung["duration"], "need": min(rung["turns"], n_turns)} if rung else None)
+                                  "duration": rung["duration"], "need": min(rung["turns"], n_turns)} if rung else None,
+                            rpc=RECOVER_RPC.get(network, "").replace("wss://", "https://"))
             base, ks = cli_command(work, list(env_run), name=f"flop-direct-{secrets.token_hex(6)}", turns=n_turns > 1)
             cmd = base + ["--network", network, "--rpc-timeout", str(rpc_s * 1000), "--keystore", ks,
                           "--password-env", PASSWORD_ENV, "--output", "agent", "session", "run", "--miner", m["miner"], "--model", m["model"],
