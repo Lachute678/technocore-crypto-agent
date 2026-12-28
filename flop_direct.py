@@ -303,7 +303,7 @@ RECOVER_MAX_TRIES = 6
 RECOVER_RPC = {"testnet": "wss://testnet.flop.network", "devnet": "wss://rpc.devnet.flop.network"}
 RECOVER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "flop_recover.mjs")
 RECOVER_ENV = ("FLOP_RECOVER_SECRET", "FLOP_RECOVER_RPC", "FLOP_RECOVER_CHANNELS", "FLOP_RECOVER_ADDR",
-               "FLOP_RECOVER_RPC_TIMEOUT_MS", "FLOP_RECOVER_TIP")
+               "FLOP_RECOVER_RPC_TIMEOUT_MS", "FLOP_RECOVER_TIP", "FLOP_RECOVER_ERA")
 # EXPLORER SẬP (testnet 29-30/11: FLOPScan 503 "Era-T reader unavailable" hơn 20 giờ): kênh mồ côi không tìm được và
 # kênh lỗi đã biết id cũng không được lấy lại escrow (bước đối soát đọc explorer trước) -> 7 kênh × 0.5 FLOP nằm khoá ở
 # PendingAck quá hạn, ví cạn. flop_chainscan.mjs đọc THẲNG chain (không seed): các kênh ví đã mở trong KHUNG GIỜ của
@@ -951,8 +951,12 @@ def cli_fee_ceiling() -> int:
 # 0 tip -> lệnh mở kênh và lệnh hoàn tiền của ví không vào khối ("outcome unknown", nonce không đổi) trong khi 47/53 lệnh mở vừa
 # vào khối có tip (giữa 0.15). SDK không có tuỳ chọn tip -> chèn vào hàm ký-gửi dùng chung, bản sao tạm trong container (--rm).
 # Tip không hoàn lại, kể cả khi giao dịch hỏng.
+# HẠN NGẮN đi kèm tip: từ ~0.07 FLOP tip, độ ưu tiên của mọi giao dịch chạm trần u64 nên bằng nhau, và hàng chờ lấy giao dịch HẾT HẠN
+# SỚM NHẤT trước. Đo 28/12, 24 khối: còn <= 16 khối vào 669/824, <= 32 vào 101/226, nhiều hơn 0/508. polkadot-js mặc định 512 khối ->
+# lệnh có tip 0.2 vẫn nằm chờ tới hết hạn. Ký hạn 32 khối; không vào kịp thì hết hiệu lực, lượt sau ký lại cùng nonce.
 CLI_SIGNER_JS = "node_modules/@flop-labs/sdk/dist/transaction-signer.js"
 OPEN_TIP_MAX = Decimal("0.5")
+TX_ERA_BLOCKS = 32
 
 
 def open_tip() -> Decimal:
@@ -1103,7 +1107,7 @@ def cli_command(workdir: str, env_names, name: str = None, turns: bool = False) 
     turns_sh = (f"node /work/turns.mjs patch {CLI_SESSION_JS} >/dev/null 2>&1"
                 ' || echo "[turns] không chèn được nhiều lượt, CLI chạy một lượt" >&2; ') if turns else ""
     tip = open_tip_raw()
-    tip_sh = (f"sed -i 's/: tx\\.signAndSend(account, callback);/: tx.signAndSend(account, {{ tip: \"{tip}\" }}, callback);/'"
+    tip_sh = (f"sed -i 's/: tx\\.signAndSend(account, callback);/: tx.signAndSend(account, {{ tip: \"{tip}\", era: {TX_ERA_BLOCKS} }}, callback);/'"
               f" {CLI_SIGNER_JS} 2>/dev/null; grep -q 'tip: \"{tip}\"' {CLI_SIGNER_JS} 2>/dev/null"
               ' || echo "[tip] không chèn được tip, CLI gửi không tip" >&2; ') if tip else ""
     pre_sh = tip_sh + turns_sh
@@ -1483,7 +1487,8 @@ def recover_channels(channels, *, wkey, addr: str, network: str, runner, log=pri
     rpc_ms = rpc_timeout_ms()
     env = {"FLOP_RECOVER_SECRET": "0x" + fg._raw_priv(wkey).hex(), "FLOP_RECOVER_RPC": rpc,
            "FLOP_RECOVER_CHANNELS": ",".join(channels), "FLOP_RECOVER_ADDR": addr,
-           "FLOP_RECOVER_RPC_TIMEOUT_MS": str(rpc_ms), "FLOP_RECOVER_TIP": str(open_tip_raw())}
+           "FLOP_RECOVER_RPC_TIMEOUT_MS": str(rpc_ms), "FLOP_RECOVER_TIP": str(open_tip_raw()),
+           "FLOP_RECOVER_ERA": str(TX_ERA_BLOCKS)}
     rc, so, se = runner(base + ["--input-type=module", "-e", script], env, 120 + 90 * len(channels) + rpc_ms // 1000)
     want = {str(c).lower() for c in channels}
     for line in (so or "").splitlines():
@@ -2067,7 +2072,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     image_now = _env("FLOP_DIRECT_IMAGE") or DEFAULT_IMAGE
     # Tip (FLOP_DIRECT_OPEN_TIP) cũng vậy: phiên hỏng vì giao dịch không vào khối không còn ý nghĩa khi đã trả tip.
     client_now = (image_now + (f"#fee{cli_fee_ceiling()}x" if cli_fee_ceiling() else "")
-                  + (f"#tip{_flop_str(open_tip())}" if open_tip() else ""))
+                  + (f"#tip{_flop_str(open_tip())}e{TX_ERA_BLOCKS}" if open_tip() else ""))
     if g.get("image") != client_now:
         cleared = 0
         g.pop("fail_run", None)

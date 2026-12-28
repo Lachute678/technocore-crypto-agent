@@ -10,7 +10,7 @@
 // Trạng thái đọc ở block ĐÃ CHỐT; kênh không đứng tên ví (agent khác ví) -> không đụng tới.
 //
 // Env: FLOP_RECOVER_RPC (wss), FLOP_RECOVER_CHANNELS (id 0x…64 hex, ngăn dấu phẩy), FLOP_RECOVER_ADDR (ví agent),
-//      FLOP_RECOVER_TIP (tip mỗi lệnh hoàn, đơn vị nhỏ nhất; trống/0 = không tip),
+//      FLOP_RECOVER_TIP (tip mỗi lệnh hoàn, đơn vị nhỏ nhất; trống/0 = không tip), FLOP_RECOVER_ERA (hạn hiệu lực, số khối),
 //      FLOP_RECOVER_SECRET (seed ed25519 0x…64 hex; không cần khi FLOP_RECOVER_DRY=1), FLOP_RECOVER_RPC_TIMEOUT_MS.
 // Ra: mỗi kênh một dòng JSON {channel, state, action, ok?, tx?, refunded?, error?}; dòng cuối {"done": true}.
 import { connectFlopApi, computeChannel } from "@flop-labs/sdk";
@@ -41,7 +41,7 @@ try {
   const at = await api.at(head);
   const block = BigInt((await api.rpc.chain.getHeader(head)).number.toString());
   const tip = /^[1-9]\d{0,17}$/.test(env.FLOP_RECOVER_TIP || "") ? env.FLOP_RECOVER_TIP : "";
-  const withTip = tip ? async (tx) => { await tx.signAsync(pair, { tip }); return tx; } : undefined;
+  const withTip = tip ? async (tx) => { await tx.signAsync(pair, { tip, era: Number(env.FLOP_RECOVER_ERA) || 32 }); return tx; } : undefined;
   const client = pair
     ? new computeChannel.ComputeChannelChainClient(new computeChannel.FlopChainSubmitter(api, pair, false, withTip)) : null;
   for (const id of ids) {

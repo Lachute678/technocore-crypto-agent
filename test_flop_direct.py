@@ -4806,7 +4806,7 @@ def test_open_tip_patches_the_sdk_signer_then_runs_the_cli(monkeypatch, tmp_path
     script = cmd[i + 4].replace("exec node", "exec echo")
     r = subprocess.run([sh, "-c", script, "flop", "session", "run"], cwd=tmp_path, capture_output=True, text=True)
     assert r.stdout.split() == ["dist/cli.js", "session", "run"] and not r.stderr
-    assert '        : tx.signAndSend(account, { tip: "200000000000000000" }, callback);' in signer.read_text()
+    assert '        : tx.signAndSend(account, { tip: "200000000000000000", era: 32 }, callback);' in signer.read_text()
     signer.write_text("changed")                              # image đổi bố cục: vẫn chạy CLI, báo stderr
     r = subprocess.run([sh, "-c", script, "flop", "session", "run"], cwd=tmp_path, capture_output=True, text=True)
     assert r.returncode == 0 and r.stdout.split() == ["dist/cli.js", "session", "run"] and "[tip]" in r.stderr
@@ -4825,5 +4825,5 @@ def test_setting_the_open_tip_clears_the_breaker_and_retries_stuck_channels(monk
     monkeypatch.setenv("FLOP_DIRECT_OPEN_TIP", "0.2")
     step(st, cli, explorer=exp, now=NOW + 120)
     g = st[fd.KEY]
-    assert g["image"] == fd.DEFAULT_IMAGE + "#tip0.2" and g.get("wait_why") != "fail breaker"
+    assert g["image"] == fd.DEFAULT_IMAGE + "#tip0.2e32" and g.get("wait_why") != "fail breaker"
     assert [p for p in g["pending"] if p["channel"] == CH2][0]["rec_tx"] == "0x" + "ab" * 32
