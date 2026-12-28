@@ -179,6 +179,8 @@ UNSUPPORTED_BACKOFF_SEC = 24 * 3600
 # Kiểm miner SẴN SÀNG ngay trước phiên (POST <endpoint>/session/info-proof như SDK, không ký, không tốn FLOP): miner
 # không trả lời / chưa ready / sai tài khoản / sai genesis / sai model thì bỏ qua lượt này, thử miner khác, kiểm lại
 # sau chừng này — thay vì mất trọn một phiên ~13 phút (30/11: phiên hỏng chiếm cả lượt).
+OFFER_WAIT_MAX_SEC = 600
+OFFER_LOOK_SEC = 8                   # khoảng cách hai lần nhìn offer khi chờ (FLOP_DIRECT_OFFER_WAIT_SEC)
 NOT_READY_BACKOFF_SEC = 1800
 READY_TIMEOUT_SEC = 20
 # CLI/SDK cũ hơn runtime chain ("Unsupported runtime spec version"): lỗi PHÍA MÌNH, không phải miner -> nghỉ chung (không
@@ -514,6 +516,7 @@ def config() -> tuple:
            "max_flop": format(max_flop, "f") if max_flop is not None else None,
            "escrow_cap": escrow_cap,
            "max_tokens": max_tokens, "context_bytes": context_bytes, "turns": turns, "min_rate": min_rate,
+           "offer_wait": max(0, min(OFFER_WAIT_MAX_SEC, int(_num("FLOP_DIRECT_OFFER_WAIT_SEC", 0)))),
            "min_escrow": escrow_floor_cfg,
            "via": via, "max_duration": max_duration,
            "per_run": max(1, int(_num("FLOP_DIRECT_MAX_PER_RUN", DEFAULT_MAX_PER_RUN))),
@@ -2999,33 +3002,76 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         if left0 is not None:
             room.append(left0)
         rpc0 = rpc_timeout_ms() // 1000
-        for m in rr:
-            if blocked(m):
-                continue
-            k = _mkey(m["miner"])
-            try:
-                offer_cache[k] = ("ok", offers_fn(m["miner"], m["model_hash"]))
-            except Exception as e:
-                offer_cache[k] = ("err", type(e).__name__)
-                continue
-            st_m = mstate(m)
-            cap_m = st_m.get("cap")
-            if not cap_m and miner_cap_fn is not None:
+        def scan():
+            """Đọc offer của các miner còn dùng được, xếp rr theo voucher/FLOP, trả tỉ suất cao nhất."""
+            for m in rr:
+                if blocked(m):
+                    continue
+                k = _mkey(m["miner"])
                 try:
-                    cap_m = miner_cap_fn(m["miner"])
-                except Exception:
-                    cap_m = None
-            chance = max(1, rate_tier(st_m.get("rate")) + rate_tier(own_rate(st_m, now))) / 20
-            rungs[k] = best_rung(offer_cache[k][1], m["miner"], m["model_hash"], escrow_max=min(room), fee=fee_est or 0,
-                                 turns=cfg["turns"], turn_tokens=cfg["context_bytes"] / TURN_BYTES_PER_TOKEN + cfg["max_tokens"],
-                                 cap=cap_m, timeout=cfg["timeout"] + rpc0,
-                                 floor=cfg["min_escrow"], chance=chance)
-        top = max((r["rate"] for r in rungs.values() if r), default=0.0)
+                    offer_cache[k] = ("ok", offers_fn(m["miner"], m["model_hash"]))
+                except Exception as e:
+                    offer_cache[k] = ("err", type(e).__name__)
+                    continue
+                st_m = mstate(m)
+                cap_m = st_m.get("cap")
+                if not cap_m and miner_cap_fn is not None:
+                    try:
+                        cap_m = miner_cap_fn(m["miner"])
+                    except Exception:
+                        cap_m = None
+                chance = max(1, rate_tier(st_m.get("rate")) + rate_tier(own_rate(st_m, now))) / 20
+                rungs[k] = best_rung(offer_cache[k][1], m["miner"], m["model_hash"], escrow_max=min(room), fee=fee_est or 0,
+                                     turns=cfg["turns"], turn_tokens=cfg["context_bytes"] / TURN_BYTES_PER_TOKEN + cfg["max_tokens"],
+                                     cap=cap_m, timeout=cfg["timeout"] + rpc0,
+                                     floor=cfg["min_escrow"], chance=chance)
+            best = max((r["rate"] for r in rungs.values() if r), default=0.0)
 
-        def _rate_step(m):
-            r = rungs.get(_mkey(m["miner"]))
-            return int((1 - r["rate"] / top) / 0.05) if r and top > 0 else 99
-        rr.sort(key=_rate_step)
+            def _rate_step(m):
+                r = rungs.get(_mkey(m["miner"]))
+                return int((1 - r["rate"] / best) / 0.05) if r and best > 0 else 99
+            rr.sort(key=_rate_step)
+            return best
+
+        for m in rr:                                                  # "no offer" của bản cũ phạt nghỉ 1 giờ: bỏ
+            if mstate(m).get("wait_why") == "no offer":
+                mstate(m).pop("wait_until", None)
+                mstate(m).pop("wait_why", None)
+        # Offer rẻ chỉ sống 1-3 phút và hay rơi vào miner đã hết chỗ. Đo 28/12: 14 miner, 10 lần nhìn trong 66 giây chỉ 2 lần có
+        # offer kèm chỗ trống, nên nhìn lại nhiều lần trong một lượt thay vì một lần rồi thoát.
+        wait_end = clock() + cfg["offer_wait"]
+        if deadline is not None:
+            wait_end = min(wait_end, deadline - cfg["timeout"] - 60)
+        dead = set()                                                  # endpoint hỏng: không hỏi lại trong lượt này
+        for look in range(1 + cfg["offer_wait"] // OFFER_LOOK_SEC):
+            top = scan()
+            ready = None
+            for m in rr:
+                k = _mkey(m["miner"])
+                if not cfg["offer_wait"] or ready_fn is None:
+                    break
+                if not rungs.get(k) or rungs[k]["rate"] < cfg["min_rate"] or k in dead or blocked(m):
+                    continue
+                try:
+                    nr = ready_fn(m)
+                except Exception as e:
+                    nr = f"kiểm sẵn sàng lỗi ({type(e).__name__})"
+                if not nr:
+                    ready = m
+                    break
+                if not nr.startswith(CAP_FULL):
+                    dead.add(k)
+            if ready is not None:
+                rr.remove(ready)
+                rr.insert(0, ready)
+                if look:
+                    log(f"[direct] có offer kèm chỗ trống ở miner {ready['miner'][:8]}… sau {look + 1} lần nhìn")
+                break
+            if ready_fn is None and top > 0 and top >= cfg["min_rate"]:
+                break
+            if clock() + OFFER_LOOK_SEC > wait_end:
+                break
+            sleep(OFFER_LOOK_SEC)
         if top > 0:
             b = max((r for r in rungs.values() if r), key=lambda r: r["rate"])
             log(f"[direct] bậc offer tốt nhất: {_flop_str(b['escrow'])} FLOP / {b['turns']} lượt / {b['duration']}s — ước "
@@ -3107,7 +3153,8 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     continue
                 info, why = pick_offer(rows, m["miner"], m["model_hash"])
                 if info is None:
-                    st.update(wait_until=now + ERROR_BACKOFF_SEC, wait_why="no offer")
+                    if not rung_mode:                                  # offer rẻ hết rồi lại có trong vài phút
+                        st.update(wait_until=now + ERROR_BACKOFF_SEC, wait_why="no offer")
                     last = ("no_offer", why)
                     continue
                 if rung_mode:

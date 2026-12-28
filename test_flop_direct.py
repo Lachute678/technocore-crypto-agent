@@ -4772,6 +4772,53 @@ def test_session_pays_the_best_rung_and_passes_it_to_the_container(monkeypatch):
     assert got["rpc"] == "https://testnet.flop.network"
 
 
+def _looks(monkeypatch, wait, offers, ready=lambda m: "", **kw):
+    """step() với đồng hồ giả: (kết quả, CLI, số lần nhìn offer, số lần ngủ)."""
+    _rung_env(monkeypatch)
+    monkeypatch.setenv("FLOP_DIRECT_OFFER_WAIT_SEC", str(wait))
+    t, n, cli = [float(NOW)], [0], CLI()
+
+    def look(miner, model_hash):
+        n[0] += 1
+        return offers(n[0])
+    slept = []
+
+    def nap(s):
+        slept.append(s)
+        t[0] += s
+    r = step(kw.pop("state", {}), cli, offers_fn=look, ready_fn=ready, clock=lambda: t[0], sleep=nap, **kw)
+    return r, cli, n[0], slept
+
+
+def test_waits_for_a_cheap_offer_to_appear(monkeypatch):
+    r, cli, n, slept = _looks(monkeypatch, 240, lambda k: [_rung(10, 1024)] if k >= 4 else [])
+    assert len(cli.sessions()) == 1 and n == 4 and slept[:3] == [fd.OFFER_LOOK_SEC] * 3
+
+
+def test_waits_for_room_at_a_full_miner(monkeypatch):
+    asked = []
+
+    def ready(m):
+        asked.append(1)
+        return fd.CAP_FULL if len(asked) < 3 else ""
+    r, cli, n, _ = _looks(monkeypatch, 240, lambda k: [_rung(10, 1024)], ready)
+    assert len(cli.sessions()) == 1 and n == 3
+
+
+def test_offer_wait_ends_and_leaves_no_penalty(monkeypatch):
+    st = {}
+    r, cli, n, slept = _looks(monkeypatch, 40, lambda k: [], state=st)
+    assert r["outcome"] == "no_offer" and cli.sessions() == [] and sum(slept) <= 40 and n == 6
+    assert "no offer" not in json.dumps(st)
+    r, cli, n, slept = _looks(monkeypatch, 0, lambda k: [])
+    assert n == 1 and slept == []
+
+
+def test_offer_wait_respects_the_run_deadline(monkeypatch):
+    r, cli, n, slept = _looks(monkeypatch, 240, lambda k: [], deadline=NOW + 1700 + 60 + 20)
+    assert sum(slept) <= 20 and cli.sessions() == []
+
+
 def test_poor_rungs_wait_without_penalising_the_miner(monkeypatch):
     _rung_env(monkeypatch)
     monkeypatch.setenv("FLOP_DIRECT_MIN_VOUCHER_PER_FLOP", "0.009")   # đã nhân tỉ lệ trả kênh (chưa rõ = 0.5)
