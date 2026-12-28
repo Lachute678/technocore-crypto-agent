@@ -303,7 +303,7 @@ RECOVER_MAX_TRIES = 6
 RECOVER_RPC = {"testnet": "wss://testnet.flop.network", "devnet": "wss://rpc.devnet.flop.network"}
 RECOVER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "flop_recover.mjs")
 RECOVER_ENV = ("FLOP_RECOVER_SECRET", "FLOP_RECOVER_RPC", "FLOP_RECOVER_CHANNELS", "FLOP_RECOVER_ADDR",
-               "FLOP_RECOVER_RPC_TIMEOUT_MS")
+               "FLOP_RECOVER_RPC_TIMEOUT_MS", "FLOP_RECOVER_TIP")
 # EXPLORER SẬP (testnet 29-30/11: FLOPScan 503 "Era-T reader unavailable" hơn 20 giờ): kênh mồ côi không tìm được và
 # kênh lỗi đã biết id cũng không được lấy lại escrow (bước đối soát đọc explorer trước) -> 7 kênh × 0.5 FLOP nằm khoá ở
 # PendingAck quá hạn, ví cạn. flop_chainscan.mjs đọc THẲNG chain (không seed): các kênh ví đã mở trong KHUNG GIỜ của
@@ -947,6 +947,26 @@ def cli_fee_ceiling() -> int:
     return v if 50 < v <= CLI_FEE_CEILING_MAX else 0
 
 
+# TIP KHI MẠNG NGHẼN (FLOP_DIRECT_OPEN_TIP, FLOP; trống/0 = tắt, trần cứng 0.5): khối đầy thì node chọn giao dịch theo tip. 24/12:
+# 0 tip -> lệnh mở kênh và lệnh hoàn tiền của ví không vào khối ("outcome unknown", nonce không đổi) trong khi 47/53 lệnh mở vừa
+# vào khối có tip (giữa 0.15). SDK không có tuỳ chọn tip -> chèn vào hàm ký-gửi dùng chung, bản sao tạm trong container (--rm).
+# Tip không hoàn lại, kể cả khi giao dịch hỏng.
+CLI_SIGNER_JS = "node_modules/@flop-labs/sdk/dist/transaction-signer.js"
+OPEN_TIP_MAX = Decimal("0.5")
+
+
+def open_tip() -> Decimal:
+    try:
+        v = Decimal(_env("FLOP_DIRECT_OPEN_TIP") or 0)
+    except ArithmeticError:
+        return Decimal(0)
+    return min(v, OPEN_TIP_MAX) if v.is_finite() and v > 0 else Decimal(0)
+
+
+def open_tip_raw() -> int:
+    return int(open_tip() * 10 ** 18)
+
+
 # NHIỀU LƯỢT TRONG MỘT KÊNH (FLOP_DIRECT_TURNS, mặc định 1 = như cũ). CLI `session run` chỉ gửi một lượt; voucher tính theo tổng
 # G_n đã kiểm chứng của kênh còn escrow/phí mở thì cố định, nên thêm lượt = thêm voucher cho cùng số FLOP. File này được
 # ghi vào /work rồi chèn MỘT lời gọi vào direct-session.js của SDK (bản sao tạm trong container --rm), ngay trước bước tất
@@ -1082,8 +1102,13 @@ def cli_command(workdir: str, env_names, name: str = None, turns: bool = False) 
     ceiling = cli_fee_ceiling()
     turns_sh = (f"node /work/turns.mjs patch {CLI_SESSION_JS} >/dev/null 2>&1"
                 ' || echo "[turns] không chèn được nhiều lượt, CLI chạy một lượt" >&2; ') if turns else ""
-    if not ceiling and turns_sh:
-        return cmd + ["--entrypoint", "sh", image, "-c", turns_sh + 'exec node dist/cli.js "$@"', "flop"], "/work/keystore.json"
+    tip = open_tip_raw()
+    tip_sh = (f"sed -i 's/: tx\\.signAndSend(account, callback);/: tx.signAndSend(account, {{ tip: \"{tip}\" }}, callback);/'"
+              f" {CLI_SIGNER_JS} 2>/dev/null; grep -q 'tip: \"{tip}\"' {CLI_SIGNER_JS} 2>/dev/null"
+              ' || echo "[tip] không chèn được tip, CLI gửi không tip" >&2; ') if tip else ""
+    pre_sh = tip_sh + turns_sh
+    if not ceiling and pre_sh:
+        return cmd + ["--entrypoint", "sh", image, "-c", pre_sh + 'exec node dist/cli.js "$@"', "flop"], "/work/keystore.json"
     if ceiling:
         # Nâng trần hệ số phí của SDK trong container (chỉ bản sao tạm của container, --rm) rồi chạy CLI như entrypoint
         # gốc (`node dist/cli.js`, cwd /app). Không khớp được dòng hằng số (image đổi bố cục) -> chạy CLI với trần mặc
@@ -1092,7 +1117,7 @@ def cli_command(workdir: str, env_names, name: str = None, turns: bool = False) 
         script = (f'sed -i "s/= 50n \\* FEE_MULTIPLIER_SCALE;/= {ceiling}n * FEE_MULTIPLIER_SCALE;/" {CLI_FEE_GUARD_JS}'
                   f' 2>/dev/null; grep -q "{pat}" {CLI_FEE_GUARD_JS} 2>/dev/null'
                   f' || echo "[fee-ceiling] không vá được trần phí, CLI giữ mặc định 50x" >&2;'
-                  f' {turns_sh}exec node dist/cli.js "$@"')
+                  f' {pre_sh}exec node dist/cli.js "$@"')
         return cmd + ["--entrypoint", "sh", image, "-c", script, "flop"], "/work/keystore.json"
     return cmd + [image], "/work/keystore.json"
 
@@ -1458,7 +1483,7 @@ def recover_channels(channels, *, wkey, addr: str, network: str, runner, log=pri
     rpc_ms = rpc_timeout_ms()
     env = {"FLOP_RECOVER_SECRET": "0x" + fg._raw_priv(wkey).hex(), "FLOP_RECOVER_RPC": rpc,
            "FLOP_RECOVER_CHANNELS": ",".join(channels), "FLOP_RECOVER_ADDR": addr,
-           "FLOP_RECOVER_RPC_TIMEOUT_MS": str(rpc_ms)}
+           "FLOP_RECOVER_RPC_TIMEOUT_MS": str(rpc_ms), "FLOP_RECOVER_TIP": str(open_tip_raw())}
     rc, so, se = runner(base + ["--input-type=module", "-e", script], env, 120 + 90 * len(channels) + rpc_ms // 1000)
     want = {str(c).lower() for c in channels}
     for line in (so or "").splitlines():
@@ -2040,7 +2065,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     # Trần phí CLI (FLOP_DIRECT_CLI_FEE_CEILING) cũng là "client mới": lỗi "fee multiplier exceeds ceiling" dưới trần cũ
     # không còn ý nghĩa -> xoá như đổi image, kể cả chuỗi lỗi liền của cầu dao (không thì 1 lỗi sau đó ngắt lại 24h).
     image_now = _env("FLOP_DIRECT_IMAGE") or DEFAULT_IMAGE
-    client_now = image_now + (f"#fee{cli_fee_ceiling()}x" if cli_fee_ceiling() else "")
+    # Tip (FLOP_DIRECT_OPEN_TIP) cũng vậy: phiên hỏng vì giao dịch không vào khối không còn ý nghĩa khi đã trả tip.
+    client_now = (image_now + (f"#fee{cli_fee_ceiling()}x" if cli_fee_ceiling() else "")
+                  + (f"#tip{_flop_str(open_tip())}" if open_tip() else ""))
     if g.get("image") != client_now:
         cleared = 0
         g.pop("fail_run", None)
@@ -2052,6 +2079,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         g.pop("wait_until", None)
         g.pop("wait_why", None)
         g["image"] = client_now
+        # Kênh kẹt đã hết lượt lấy lại escrow bằng client cũ (lệnh hoàn không vào khối): cho thử lại từ đầu.
+        g["pending"] = [{k: v for k, v in p.items() if k not in ("rec_tries", "rec_at")} if isinstance(p, dict) and not p.get("rec_tx")
+                        else p for p in g.get("pending") or []]
         if cleared:
             log(f"[direct] image CLI mới ({image_now.split('@')[0].rsplit(':', 1)[-1]}) — xoá lịch sử lỗi của {cleared} "
                 "miner, thử lại bằng client mới")
@@ -2388,7 +2418,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
         except Exception:
             fr = None
         if fr is not None and fr.is_finite() and fr > 0:
-            rfee = fr / fee_per_mult() * REFUND_PER_MULT       # hệ số phí x phí hoàn mỗi đơn vị
+            rfee = fr / fee_per_mult() * REFUND_PER_MULT + open_tip()       # hệ số phí x phí hoàn mỗi đơn vị, cộng tip
             esc_of = {}
             for p in g["pending"]:
                 try:
@@ -2744,7 +2774,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             fee_est = Decimal(str(fl["v"]))
     if fee_est is not None:
         rr_ratio = refund_reserve_ratio()
-        bal["fee"] = fee_est * FEE_SAFETY + fee_est * rr_ratio   # phí mở + phí hoàn nếu hỏng
+        bal["fee"] = fee_est * FEE_SAFETY + fee_est * rr_ratio + open_tip()   # phí mở + phí hoàn nếu hỏng + tip
         if rr_ratio != REFUND_FEE_RATIO * REFUND_SAFETY:
             out["refund_reserve"] = float(rr_ratio)
         out["fee_est"] = float(fee_est)
@@ -2783,7 +2813,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             if high and (now - since < wait_max or recent_ok) and watch_s > 0 and raw is not None and not late:
                 # Canh phí: escrow chừa phí theo TRẦN (chỉ mở khi phí <= trần), đi tiếp tới ngay trước CLI rồi đọc dồn.
                 watch_mode, high = True, False
-                bal["fee"] = fmax * FEE_SAFETY + fmax * rr_ratio
+                bal["fee"] = fmax * FEE_SAFETY + fmax * rr_ratio + open_tip()
                 bal["avail"] = raw - bal["fee"]
                 av0 = bal["avail"]
                 out["fee_watch"] = {"basis": float(fmax)}

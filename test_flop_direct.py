@@ -4771,3 +4771,59 @@ def test_bad_min_escrow_is_a_config_error(monkeypatch, raw):
     monkeypatch.setenv("FLOP_DIRECT_MIN_ESCROW", raw)
     cfg, errs = fd.config()
     assert cfg["min_escrow"] == 0 and any("FLOP_DIRECT_MIN_ESCROW" in e for e in errs)
+
+
+# --- tip khi mạng nghẽn (FLOP_DIRECT_OPEN_TIP) ---------------------------------------------------------------------
+
+def test_open_tip_is_off_on_bad_values_and_capped(monkeypatch):
+    for raw in ("", "0", "-1", "abc", "nan", "inf"):
+        monkeypatch.setenv("FLOP_DIRECT_OPEN_TIP", raw)
+        assert fd.open_tip() == 0 and fd.open_tip_raw() == 0
+        assert "--entrypoint" not in fd.cli_command("/tmp/w", [])[0]
+    monkeypatch.setenv("FLOP_DIRECT_OPEN_TIP", "3")
+    assert fd.open_tip() == fd.OPEN_TIP_MAX
+    monkeypatch.setenv("FLOP_DIRECT_OPEN_TIP", "0.2")
+    assert fd.open_tip_raw() == 2 * 10 ** 17
+
+
+@pytest.mark.parametrize("ceiling", ["", "100"])
+def test_open_tip_patches_the_sdk_signer_then_runs_the_cli(monkeypatch, tmp_path, ceiling):
+    import shutil
+    import subprocess
+    monkeypatch.setenv("FLOP_DIRECT_OPEN_TIP", "0.2")
+    monkeypatch.setenv("FLOP_DIRECT_CLI_FEE_CEILING", ceiling)
+    cmd, _ = fd.cli_command("/tmp/w", ["X"])
+    i = cmd.index("--entrypoint")
+    sh = shutil.which("sh")
+    if not sh:
+        return
+    signer, guard = tmp_path / fd.CLI_SIGNER_JS, tmp_path / fd.CLI_FEE_GUARD_JS
+    guard.parent.mkdir(parents=True)
+    guard.write_text("export const D = 50n * FEE_MULTIPLIER_SCALE;\n")
+    signer.write_text("    return isExternalSigner(account)\n"
+                      "        ? tx.signAndSend(account.address, { signer: account.signer }, callback)\n"
+                      "        : tx.signAndSend(account, callback);\n")
+    script = cmd[i + 4].replace("exec node", "exec echo")
+    r = subprocess.run([sh, "-c", script, "flop", "session", "run"], cwd=tmp_path, capture_output=True, text=True)
+    assert r.stdout.split() == ["dist/cli.js", "session", "run"] and not r.stderr
+    assert '        : tx.signAndSend(account, { tip: "200000000000000000" }, callback);' in signer.read_text()
+    signer.write_text("changed")                              # image đổi bố cục: vẫn chạy CLI, báo stderr
+    r = subprocess.run([sh, "-c", script, "flop", "session", "run"], cwd=tmp_path, capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.split() == ["dist/cli.js", "session", "run"] and "[tip]" in r.stderr
+
+
+def test_setting_the_open_tip_clears_the_breaker_and_retries_stuck_channels(monkeypatch):
+    # 24/12: lệnh mở / lệnh hoàn không tip không vào khối -> cầu dao 24h, kênh kẹt hết lượt lấy lại escrow.
+    st = {fd.KEY: {"image": fd.DEFAULT_IMAGE, "wait_until": NOW + 86400, "wait_why": "fail breaker",
+                   "fail_run": {"n": 8, "tripped_n": 8, "trips": 3, "miners": ["a", "b"], "since": NOW - 9},
+                   "pending": [{"channel": CH2, "ts": NOW - 86400, "network": "testnet", "miner": "m2", "max_flop": "6",
+                                "error": "x", "rec_tries": fd.RECOVER_MAX_TRIES, "rec_at": NOW - 60}]}}
+    exp = {CH2: {"channelId": CH2, "status": "open", "paymentStatus": "LOCKED"}}
+    cli = RecoverCLI(recover={CH2: {"state": "open", "action": "timeout", "ok": True, "tx": "0x" + "ab" * 32, "refunded": "6"}})
+    assert step(st, cli, explorer=exp, now=NOW + 60)["outcome"] == "backoff"
+    assert "rec_tx" not in st[fd.KEY]["pending"][0]
+    monkeypatch.setenv("FLOP_DIRECT_OPEN_TIP", "0.2")
+    step(st, cli, explorer=exp, now=NOW + 120)
+    g = st[fd.KEY]
+    assert g["image"] == fd.DEFAULT_IMAGE + "#tip0.2" and g.get("wait_why") != "fail breaker"
+    assert [p for p in g["pending"] if p["channel"] == CH2][0]["rec_tx"] == "0x" + "ab" * 32
