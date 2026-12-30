@@ -470,7 +470,7 @@ HOME_W = fac.claim_window("4-14")                             # khung mẫu cho 
 
 def test_home_window_matches_task_schedule_and_presigned_slots():
     w = fac.claim_window("1-11")                               # khung cũ của máy nhà (đặt lại bằng biến trên máy); làn Actions 11-1
-    assert w == (60, 660) and sp.HOME_WINDOW == "1-11"         # 28/12: về lại khung của máy nhà
+    assert w == (60, 660) and fac.claim_window(sp.HOME_WINDOW) == w   # fork: hai làn so le (bản chính 30/12: "all", chỉ máy nhà)
     gh = fac.claim_window("11-1")                              # hai làn không bao giờ cùng được gửi
     assert not any(fac.in_window(DAY0 + s, w) and fac.in_window(DAY0 + s, gh) for s in range(1200))
     for h in range(24):                                        # chữ ký HH:05Z và lượt :01:29 / :21:29 / :41:29
@@ -653,8 +653,8 @@ def test_home_burst_waits_what_the_faucet_asks():
     ans = [(503, {"reason": "faucet_busy", "queue": "busy", "retryAfterSeconds": w}) for w in (31, 28, 1)]
     ans += [(503, {"reason": "faucet_busy"}), (200, {"success": True, "txHash": "0x1"})]
     out = sp.run(_doc(), st, now, get=_get, post=_post(ans, sent), txs_fn=lambda a: [], sleep=naps.append, log=logs.append)
-    assert out.startswith("claimed") and naps == [20, 20, 20, sp.PAUSE_SEC] and len({b["nonce"] for b in sent}) == 1
-    assert "chờ 20s (faucet hẹn 31s)" in logs[0] and "không hẹn" in logs[3]
+    assert out.startswith("claimed") and naps == [31, 28, 20, sp.PAUSE_SEC] and len({b["nonce"] for b in sent}) == 1
+    assert "chờ 31s (faucet hẹn 31s)" in logs[0] and "chờ 20s (faucet hẹn 1s)" in logs[2] and "không hẹn" in logs[3]
 
 
 def test_home_burst_fits_the_window_and_a_long_wait_is_not_cut_short():
@@ -662,7 +662,7 @@ def test_home_burst_fits_the_window_and_a_long_wait_is_not_cut_short():
     now, sent, st = DAY0 + 20 * 3600 + 4 * 60 + 44, [], {}
     sp.run(_doc(), st, now, get=_get, post=_post([ans] * sp.TRIES, sent), txs_fn=lambda a: [], sleep=lambda s: None,
            log=lambda m: None, window=HOME_W)
-    assert len(sent) == 27 < sp.TRIES and st["next_ts"] == DAY0 + 20 * 3600 + 24 * 60          # khung hết trước 30 lần
+    assert len(sent) == 17 < sp.TRIES and st["next_ts"] == DAY0 + 20 * 3600 + 24 * 60          # 31 giây một lần (30/12; trước: 20 giây, 27 lần)
     for w in (HOME_W, None):
         sent, naps, st = [], [], {}
         out = sp.run(_doc(), st, now, get=_get, txs_fn=lambda a: [], sleep=naps.append, log=lambda m: None, window=w,
@@ -786,9 +786,9 @@ def test_home_watch_keeps_sending_for_as_long_as_the_faucet_stays_open():
     w.day(6 * 3600)
     ts = [a for a, _, _ in w.sent]
     gaps = [b - a for a, b in zip(ts, ts[1:])]
-    assert min(gaps) == 27 and max(gaps) <= 27 + 75                           # không có trần số lần; hở nhất là lúc giao lượt
-    assert len(ts) >= 6 * 3600 / 27 * 0.93
-    assert len(w.st["sent"]) <= 3600 / 27 + 1                                 # file trạng thái không phình
+    assert min(gaps) == sp.WATCH_MIN and max(gaps) <= sp.WATCH_MIN + 75       # 30/12: 60 giây một lần; hở nhất là lúc giao lượt
+    assert len(ts) >= 6 * 3600 / sp.WATCH_MIN * 0.93
+    assert len(w.st["sent"]) <= 3600 / sp.WATCH_MIN + 1                       # file trạng thái không phình
 
 
 def test_home_watch_waits_as_long_as_the_faucet_asks_even_across_runs():
@@ -802,15 +802,16 @@ def test_home_watch_sends_only_while_the_faucet_is_open():
     w = _World([(100, 220), (700, 790)], headers={"Retry-After": "27"})
     w.run()
     first, second = [a for a, _, _ in w.sent if a < 400], [a for a, _, _ in w.sent if a > 400]
-    assert all(o for _, _, o in w.sent) and len(first) >= 4 and len(second) >= 3
-    assert {b - a for x in (first, second) for a, b in zip(x, x[1:])} == {27.0}
+    assert all(o for _, _, o in w.sent) and len(first) >= 2 and len(second) >= 2
+    assert {b - a for x in (first, second) for a, b in zip(x, x[1:])} == {float(sp.WATCH_MIN)}
     assert len({n for _, n, _ in w.sent}) == 1                                # cùng một chữ ký
 
 
 def test_home_watch_waits_exactly_what_each_busy_answer_asks():
     busy = {"reason": "faucet_busy", "queue": "busy"}
-    for ans, hint, gap in [((503, busy), "22", 22), ((503, busy), "36", 36), ((503, busy), "90", 90), ((503, busy), "1", 10), ((503, busy), None, 20),
-                           ((503, {"reason": "indexer_unavailable"}), "27", 27), ((502, None), None, 20)]:
+    # 30/12: cách nhau ít nhất WATCH_MIN = 60 giây, lâu hơn nếu faucet hẹn
+    for ans, hint, gap in [((503, busy), "22", 60), ((503, busy), "36", 60), ((503, busy), "90", 90), ((503, busy), "1", 60), ((503, busy), None, 60),
+                           ((503, {"reason": "indexer_unavailable"}), "27", 60), ((502, None), None, 60)]:
         w = _World([(0, 10 ** 9)], answer=ans, headers={"Retry-After": hint} if hint else {})
         w.run()
         ts = [a for a, _, _ in w.sent]
@@ -859,7 +860,7 @@ def test_home_main_sends_sync_in_its_window_by_default_and_the_env_can_bring_the
     monkeypatch.setenv("FLOP_FAUCET_SYNC", "off")
     monkeypatch.setenv("FLOP_FAUCET_KEEP_CLAIM", "on")
     sp.main(["--file", str(f)])
-    assert seen == [(False, (60, 660), True, False), (True, None, False, True)]
+    assert seen == [(False, (60, 660), True, False), (True, None, False, True)]     # fork: mặc định khung 1-11, gửi đồng bộ
 
 
 # --- máy nhà gửi đồng bộ (26/12) -----------------------------------------------------------------------------------
@@ -922,10 +923,27 @@ def test_home_sync_timeout_then_edge_busy_moves_on_next_burst_when_the_wallet_is
     old = s1[0]["nonce"]
     assert st["pending"] == old and {b["nonce"] for b in s1} == {old}
     ok = (200, {"success": True, "txHash": "0x9"})
-    for txs, fresh in ((lambda a: [], True), (lambda a: None, False)):          # không đọc được ví: giữ chữ ký cũ
+    for txs in (lambda a: [], lambda a: None):          # 29/12: explorer hỏng, giữ chữ ký cũ mãi -> 409 lúc lọt cửa
         s2, st2 = [], {**json.loads(json.dumps(st)), "next_ts": 0}
         sp.run(_doc(), st2, now + 3600, get=_get_async, post=_post([ok], s2), txs_fn=txs, sleep=lambda s: None, sync=True)
-        assert (int(s2[0]["nonce"]) > int(old)) is fresh and (s2[0]["nonce"] == old) is not fresh
+        assert int(s2[0]["nonce"]) > int(old) and old in st2["used"]
+
+
+def test_home_moves_to_the_next_signature_at_the_next_burst_even_when_the_wallet_cannot_be_read():
+    """29/12: đơn 00:24 bị giữ 00:28, làn kia đã gửi 00:31; đợt 00:41 phải dùng chữ ký 00:44 chứ không gửi lại 00:24."""
+    doc = _doc20()
+    burst = next(int(c["not_before"]) for c in doc["claims"] if int(c["not_before"]) >= G0) - 180                                      # đợt mở ở phút 1, khung chữ ký ở phút 4
+    st, s1, s2, t = {}, [], [], [0]
+    edge = (503, {"reason": "faucet_busy", "queue": "busy"})
+
+    def go(at, answers, sent):
+        t[0] = 0
+        return sp.run(doc, st, at, get=_get_async, txs_fn=lambda a: None, spend_fn=lambda a, x: None, log=lambda m: None, sync=True,
+                      sleep=lambda s: t.__setitem__(0, t[0] + s), clock=lambda: at + t[0], window=fac.claim_window("1-11"), post=_timeout_then(answers, sent))
+    go(burst, [edge] * 20 + [type("ReadTimeout", (Exception,), {})()] + [edge] * 40, s1)
+    st["next_ts"] = 0
+    go(burst + 1200, [(200, {"success": True, "txHash": "0x9"})], s2)
+    assert len(s1) > 21 and int(s2[0]["nonce"]) > int(s1[-1]["nonce"])
 
 
 def test_home_sync_is_on_unless_switched_off_and_waits_long_enough(monkeypatch):
@@ -985,13 +1003,13 @@ def test_home_keeps_the_same_claim_through_502_until_it_is_paid():
         outs.append(w.run())
         assert len(outs) < 5
         w.t = max(w.t, float(w.st.get("next_ts") or 0))
-    assert len(outs) == 2 and outs[-1].startswith("claimed-async:finalized")                       # qua cả hai lượt lịch
+    assert len(outs) == 3 and outs[-1].startswith("claimed-async:finalized")                       # 60 giây một lần: qua ba lượt lịch
     assert len({n for _, n, _ in w.sent}) == 1 and len(w.sent) == 50
     assert "receipt" not in w.st and "bare502" not in w.st and "pending" not in w.st
     assert not any("SECRET" in m for m in w.logs)
     gaps = [b[0] - a[0] for a, b in zip(w.sent[1:], w.sent[2:])]
     assert min(gaps) >= 28                                                                         # không gửi sớm hơn giờ faucet hẹn
-    assert sum(b - a < sp.RECEIPT_EVERY for a, b in zip(w.asked, w.asked[1:])) <= 1                # chỉ lúc sang lượt mới
+    assert sum(b - a < sp.RECEIPT_EVERY for a, b in zip(w.asked, w.asked[1:])) <= len(outs) - 1    # chỉ lúc sang lượt mới
 
 
 def test_home_drops_the_claim_only_after_six_hours_of_502():
@@ -1127,3 +1145,77 @@ def test_two_lanes_never_kill_each_others_claim_for_five_hours_of_502(monkeypatc
                                 http_get_receipt=lambda u, r: (502, None, {}), sleep=lambda s: None, log=lambda m: None)
     assert codes.count(202) > 10 and codes.count(409) <= 1                               # chỉ đơn kiểu cũ bị từ chối
     assert len(taken) == 1 and gh["nonce"] == home["pending"] == str(top[0])
+
+
+# --- 30/12: chữ ký 5 phút một cái, thay đơn bị giữ ngay trong đợt ----------------------------------------------------
+def test_presign_every_5_minutes_keeps_the_old_20_minute_slots(tmp_path):
+    s = ps.every_slots(5).split(",")
+    assert len(s) == 288 and s[:3] == ["00:04", "00:09", "00:14"] and s[-1] == "23:59"
+    assert {"00:04", "00:24", "00:44", "13:24"} <= set(s)
+    for bad in (0, 7, 61):
+        try:
+            ps.every_slots(bad)
+            assert False, bad
+        except ValueError:
+            pass
+    out = tmp_path / "p.json"
+    assert ps.main(["--expect", ADDR, "--days", "2", "--every", "5", "--out", str(out), "--start", "2026-11-29"],
+                   prompt=lambda p: SEED, get=_get, now=DAY0) == 0
+    c = json.loads(out.read_text(encoding="utf-8"))["claims"]
+    assert len(c) == 576 and {b["not_before"] - a["not_before"] for a, b in zip(c, c[1:])} == {300}
+    assert c[0]["not_before"] == DAY0 + 4 * 60
+    assert ps.main(["--expect", ADDR, "--every", "7", "--out", str(out)], prompt=lambda p: SEED, get=_get, now=DAY0) == 1
+
+
+class _Held(_World):
+    """Máy nhà canh liên tục, gửi đồng bộ: lần gửi thứ `held` bị faucet giữ 100 giây rồi hết giờ chờ, còn lại báo bận."""
+
+    def __init__(self, doc, txs=lambda t: [], held=1):
+        super().__init__([(0, 10 ** 9)])
+        self.doc, self.txs, self.held = doc, txs, held
+
+    def post(self, url, body):
+        self.sent.append((self.t - W0, body["nonce"], True))
+        if len(self.sent) == self.held:
+            self.t += 100
+            raise type("ReadTimeout", (Exception,), {})()
+        return 503, {"reason": "faucet_busy", "queue": "busy"}, {}
+
+    def run(self):
+        return sp.run(self.doc, self.st, self.t, get=self.get, post=self.post, txs_fn=lambda a: self.txs(self.t - W0),
+                      spend_fn=lambda a, t: 1.0, sleep=self.sleep, log=self.logs.append, clock=lambda: self.t, watch=True,
+                      sync=True, save=lambda: None)
+
+
+def _every5():
+    return ps.build(KEY, ADDR, GEN, ps.slot_times("2026-11-29", 2, ps.every_slots(5)))
+
+
+def test_home_replaces_a_held_claim_five_minutes_later_in_the_same_watch():
+    w = _Held(_every5())
+    w.run()
+    old = w.sent[0][1]
+    new = [(a, n) for a, n, _ in w.sent if n != old]
+    assert new and 100 + fac.TIMEOUT_RENEW <= new[0][0] <= 100 + fac.TIMEOUT_RENEW + 2 * sp.WATCH_MIN
+    assert len({n for _, n in new}) == 1 and int(new[0][1]) > int(old) and old in w.st["used"]
+    assert sum("dùng chữ ký mới hơn" in m for m in w.logs) == 1
+
+
+def test_home_waits_ten_minutes_before_replacing_when_the_wallet_cannot_be_read():
+    w = _Held(_every5(), txs=lambda t: None)
+    w.run()
+    old = w.sent[0][1]
+    first_new = min(a for a, n, _ in w.sent if n != old)
+    assert 100 + fac.TIMEOUT_RENEW + fac.UNREAD_EXTRA <= first_new <= 100 + fac.TIMEOUT_RENEW + fac.UNREAD_EXTRA + 2 * sp.WATCH_MIN
+
+
+def test_home_keeps_a_held_claim_while_no_newer_signature_exists():
+    w = _Held(_doc())                                   # chữ ký cũ: mỗi giờ một cái
+    w.run()
+    assert len({n for _, n, _ in w.sent}) == 1
+
+
+def test_home_stops_when_the_held_claim_is_paid_meanwhile():
+    w = _Held(_every5(), txs=lambda t: [_grant(int(W0 + 200))] if t >= 200 else [])
+    assert w.run() == "claimed-late"
+    assert len({n for _, n, _ in w.sent}) == 1 and "pending" not in w.st

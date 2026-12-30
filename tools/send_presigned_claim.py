@@ -49,7 +49,7 @@ DEFAULT_FILE = Path(os.environ.get("USERPROFILE") or Path.home()) / ".flop-fauce
 EXPLORER = "https://testnet.flopscan.io"
 TRIES = 30                         # chủ ví 25/12 22h25 VN, trước 15; làn Actions cũng tối đa 30 từ 26/12 (fac.BUSY_TRIES_MAX). Khung 1-11 dừng
                                    # đợt trước: mỗi lần gửi mất ~23 giây kể cả chờ trả lời nên thực tế ~24 lần mỗi đợt
-PAUSE_SEC = fac.BUSY_PAUSE_SEC     # 20 giây một lần (chủ ví 25/12 tối); faucet hẹn trên 60 giây thì chờ đủ giờ hẹn; đợt mỗi 20 phút (khung giờ)
+PAUSE_SEC = fac.BUSY_PAUSE_SEC     # ít nhất 20 giây một lần; từ 30/12 chờ đúng số giây faucet hẹn (fac.busy_pause); đợt mỗi 20 phút (khung giờ)
 CLOSED_WAIT = 1800
 TRANSIENT_WAIT = 900
 # Faucet vẫn bận sau một đợt (tối đa TRIES lần, cách nhau PAUSE_SEC, dừng khi hết khung, ~9 phút): hẹn lại 20 phút tính từ ĐẦU đợt (chủ ví chọn 13/12 tối;
@@ -71,6 +71,11 @@ BUSY_WAIT = 1200
 # đồng bộ 26/12 09:23Z - 27/12 08:51Z: 10 đơn được nhận, 4 có tiền (41 FLOP / 23,5 giờ); async + giữ đơn 27/12 08:51Z - 28/12 03:37Z:
 # ~10 lần được nhận, 1 có tiền (10 FLOP / 19 giờ). Muốn chạy kiểu kia: trên máy FLOP_FAUCET_CLAIM_WINDOW=all, FLOP_FAUCET_SYNC=off,
 # FLOP_FAUCET_KEEP_CLAIM=on.
+# 30/12 (chủ ví: "xin faucet giống github.com/QuyTu9868/Flop_network, chỉ chạy ở máy nhà, tắt làn github"): CHỈ MÁY NHÀ, CANH LIÊN TỤC
+# ("all"), gửi đồng bộ, mỗi lần gửi cách nhau ít nhất WATCH_MIN = 60 giây (như vòng `node farm.mjs; sleep 60` của họ), lâu hơn nếu faucet hẹn.
+# Khác họ: vẫn chỉ gửi khi /limits báo đang nhận đơn. Làn Actions TẮT (Variable FLOP_FAUCET_AGENT_CLAIM=off). Về lại hai làn so le:
+# HOME_WINDOW = "1-11", WATCH_MIN = 10, FLOP_FAUCET_AGENT_CLAIM=on.
+# FORK: giữ HAI LÀN SO LE (máy nhà hay tắt nên làn Actions vẫn bật, khung 11-1). "all" + làn Actions bật = hai làn đè nonce nhau.
 HOME_WINDOW = "1-11"
 WATCH_SEC = 1150                   # xong trước lượt lịch sau đúng 20 phút (tác vụ 5 phút một lần, bỏ qua khi lượt cũ còn chạy)
 WATCH_POLL_SEC = 5                  # chủ ví 25/12 (trước 15): faucet đóng thì đọc /limits mỗi 5 giây để gửi sớm khi mở lại; chỉ đọc, KHÔNG gửi thêm đơn
@@ -78,7 +83,7 @@ WATCH_POLL_SEC = 5                  # chủ ví 25/12 (trước 15): faucet đó
 # Không hẹn: PAUSE_SEC. Hẹn dưới WATCH_MIN: WATCH_MIN (khoảng nghỉ mỗi IP faucet công bố, ipCooldownMs). Dày hơn các mức từng bị Cloudflare chặn
 # (31 lần / 20 phút ngày 02/12, 22 lần / 18 phút ngày 03/12): bị 429 thì nghỉ đúng giờ được hẹn (thường 1 giờ) rồi mới gửi lại; số lần
 # gửi trong giờ gần nhất được ghi vào nhật ký để biết ngưỡng.
-WATCH_MIN = 10
+WATCH_MIN = 60                     # 30/12 (trước 10): ~60 lần gửi / giờ khi faucet mở, dưới mức 96 / giờ từng gửi không bị chặn (25/12)
 WATCH_TRIES = 200                  # chỉ để vòng lặp có điểm dừng; WATCH_SEC / WATCH_MIN = 115 lần là hết giờ trước
 SENT_KEEP = 3600                   # nhớ giờ các lần gửi trong 1 giờ gần nhất
 WATCH_RETRY = 240                  # đọc lỗi / chưa chi đủ: lượt lịch kế (5 phút) xem lại
@@ -121,6 +126,7 @@ SPEND_WAIT = 900
 REFILL_MIN_SPEND = fac.REFILL_MIN_SPEND
 
 
+PAID = object()                     # renew_mid_burst: tiền của đơn bị giữ đã về ví
 RESEND = "resend-same-claim"        # follow_receipt(keep=True): chưa có kết quả cuối, giữ biên nhận và gửi lại ĐÚNG đơn cũ
 RECEIPT_EVERY = 60                 # đang giữ đơn: hỏi biên nhận + xem ví mỗi phút, xen giữa các lần gửi lại
 
@@ -376,13 +382,12 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
         state.setdefault("used", []).append(state["pending"])      # giữ quá lâu (faucet cứ nói "đang chờ" / bận) mà ví vẫn chưa có tiền: thôi
         _forget(state)
     s502 = state.get("sync_502")
-    if (isinstance(s502, list) and len(s502) == 2 and txs is not None and not state.get("receipt")
-            and state.get("pending") == s502[0] and now - s502[1] >= RENEW_AFTER
+    if (state.get("pending") and not state.get("receipt") and fac.renew_due(s502, state["pending"], now, txs is not None)
             and pick(doc, {**state, "pending": None, "used": [*(state.get("used") or []), s502[0]]}, now, lead) is not None):
-        state.setdefault("used", []).append(s502[0])          # ví đọc được mà chưa có tiền: chữ ký đó hỏng, dùng cái mới hơn
+        state.setdefault("used", []).append(s502[0])          # đủ lâu mà ví chưa có tiền / không đọc được: dùng cái mới hơn
         for k in ("pending", "busy_nonce", "sync_502"):
             state.pop(k, None)
-        log("đơn đồng bộ gặp 502 / hết giờ chờ, ví chưa có tiền — dùng chữ ký mới hơn")
+        log(f"đơn đồng bộ gặp 502 / hết giờ chờ, {'ví chưa có tiền' if txs is not None else 'không đọc được ví'} — dùng chữ ký mới hơn")
     # Nonce dở mới chỉ bị báo đầy ở cổng (chưa tới faucet): đổi sang chữ ký mới nhất. Giữ mãi thì làn kia lọt cửa với nonce
     # cao hơn là nó thành vô dụng: 26/12 giữ nonce 14:24 tới 16:29, lần duy nhất lọt cửa nhận 409 nonce_reused.
     old = state.get("pending")
@@ -480,6 +485,32 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
     shut = ""
     poll_at = t_now() + RECEIPT_EVERY                    # đang giữ đơn: lần hỏi biên nhận kế tiếp
     held = False                                        # faucet từng giữ kết nối tới hết giờ chờ: tiền có thể đang về
+    recheck = 0                                         # lần xem ví kế tiếp để thay đơn bị giữ (renew_mid_burst)
+
+    def renew_mid_burst():
+        """30/12 (chủ ví): đơn đồng bộ bị giữ tới hết giờ chờ mà không ra tiền -> thay NGAY trong đợt bằng chữ ký mới hơn
+        (fac.renew_due: 5 phút khi ví đọc được mà chưa có tiền, 10 phút khi không đọc được). Chưa có chữ ký mới hơn: giữ."""
+        nonlocal recheck
+        s502 = state.get("sync_502")
+        if not (sync and not state.get("receipt") and isinstance(s502, list) and len(s502) == 2
+                and s502[0] == c["nonce"] and t_now() >= max(recheck, s502[1] + RENEW_AFTER)):
+            return None
+        recheck = t_now() + RENEW_AFTER
+        if late_grant():
+            return PAID
+        if not fac.renew_due(s502, c["nonce"], t_now(), txs_fn(addr) is not None):
+            return None
+        newer = pick(doc, {**state, "pending": None, "used": [*(state.get("used") or []), c["nonce"]]}, t_now())
+        if newer is None:
+            return None
+        state.setdefault("used", []).append(c["nonce"])
+        for k in ("busy_nonce", "sync_502", "maybe_in"):
+            state.pop(k, None)
+        state["pending"] = newer["nonce"]
+        save()
+        log(f"đơn bị giữ quá {fac.TIMEOUT_RENEW // 60} phút mà chưa có tiền — dùng chữ ký mới hơn")
+        return newer
+
     tries = WATCH_TRIES if watch else TRIES
     for i in range(tries):
         if held and late_grant():
@@ -487,6 +518,14 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
             _forget(state)
             log("tiền đã về ví sau lần faucet giữ kết nối — dừng, không gửi nữa")
             return "claimed-late"
+        fresh = renew_mid_burst()
+        if fresh is PAID:
+            state.setdefault("used", []).append(c["nonce"])
+            _forget(state)
+            log("tiền của đơn bị giữ đã về ví — dừng, không gửi nữa")
+            return "claimed-late"
+        if fresh is not None:
+            c, resumed, queued = fresh, False, False
         if keep and state.get("receipt") and t_now() >= poll_at:
             if late_grant():
                 state.setdefault("used", []).append(c["nonce"])
@@ -597,9 +636,11 @@ def run(doc: dict, state: dict, now: float, *, get=http_get, post=http_post, txs
                 log(f"bị chặn vì gửi dày: {len(recent_sends())} lần trong 1 giờ gần nhất — nghỉ {int(state['next_ts'] - t_now())}s")
             return "edge-rate-limited:429"
         if reason not in fac.FINAL_FAILURES and (st >= 500 or st == 0 or reason in ("retry_later", "indexer_unavailable", "grant_pending", "faucet_busy")):
-            pause, why = fac.busy_pause(wait)             # 20 giây; hẹn trên 60 giây thì chờ đủ giờ hẹn
+            pause, why = fac.busy_pause(wait)             # đúng giờ faucet hẹn, ít nhất 20 giây
             if watch and wait is not None:
                 pause = max(wait, WATCH_MIN)                # đúng số giây faucet hẹn
+            elif watch:
+                pause = max(pause, WATCH_MIN)               # không hẹn: vẫn cách nhau WATCH_MIN
             log(f"[{i + 1}{'' if watch else f'/{tries}'}] faucet bận ({st} {detail}) — chờ {pause}s ({why}), {swap or 'giữ nguyên nonce'}")
             last_wait = wait or 0
             if watch:

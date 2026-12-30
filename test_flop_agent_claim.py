@@ -564,8 +564,9 @@ def test_30_tries_fill_the_actions_window_without_entering_the_home_window(monke
 
     rec, out, _ = fac.run_step({}, KEY, ADDR, t[0], _get(), send, sleep=lambda x: t.__setitem__(0, t[0] + x),
                                log=lambda m: None, window=w, clock=lambda: t[0])
-    assert out == "busy-edge-keep-nonce:503" and 18 <= len(at) < 30
-    assert all(fac.in_window(x, w) and not fac.in_window(x, home) for x in at) and at[-1] - at[0] > 7 * 60
+    assert out == "busy-edge-keep-nonce:503" and 12 <= len(at) < 30                 # 30/12: 28 giây hẹn + 2 giây trả lời
+    assert all(fac.in_window(x, w) and not fac.in_window(x, home) for x in at) and at[-1] - at[0] > 6 * 60
+    assert all(b - a >= 28 for a, b in zip(at, at[1:]))
 
 
 def test_nonce_reused_signs_above_faucet_floor_instead_of_6h(monkeypatch):
@@ -644,6 +645,126 @@ def test_main_waits_for_the_claim_before_saving_to_kv():
     src = inspect.getsource(ac.main)
     assert src.index("testnet_claim_start(") < src.index("direct_session_step(") < src.index("_claim_thread.join()") \
         < src.index("persist_durable_to_kv(")
+
+
+# --- 28/12: phiên mua dài giữ lượt agent 1-2 giờ -> luồng phụ xin faucet tiếp trong lúc đó ----------------------
+
+def _watch(monkeypatch, step, state=None, poll=0.01, error=0.01, first=None):
+    import agent_cron as ac
+    monkeypatch.setenv("FLOP_FAUCET_AGENT_CLAIM", "on")
+    monkeypatch.setattr(ac, "CLAIM_WATCH_POLL", poll)
+    monkeypatch.setattr(ac, "CLAIM_WATCH_ERROR", error)
+    monkeypatch.setattr(ac, "testnet_claim_step", step)
+    return ac.testnet_claim_watch({} if state is None else state, KEY, first)
+
+
+def _until(cond, sec=5):
+    import time
+    end = time.time() + sec
+    while not cond() and time.time() < end:
+        time.sleep(0.005)
+    assert cond()
+
+
+def test_the_faucet_is_asked_again_while_a_long_session_runs(monkeypatch):
+    import time
+    state, ran = {}, []
+
+    def step(st, k, stop=None):
+        ran.append(stop)
+        st[fac.KEY] = {"next_ts": time.time() + (0.05 if len(ran) < 3 else 9999)}
+        return "busy-edge-keep-nonce:503"
+    stop, t = _watch(monkeypatch, step, state)
+    _until(lambda: len(ran) == 3)
+    time.sleep(0.1)
+    assert len(ran) == 3 and ran[0] is stop            # chưa tới giờ hẹn thì không gửi
+    stop.set()
+    t.join(5)
+    assert not t.is_alive()
+
+
+def test_the_watch_never_overlaps_the_first_burst_and_stops_at_once(monkeypatch):
+    import threading
+    import time
+    go, ran = threading.Event(), []
+    first = threading.Thread(target=go.wait, args=(5,))
+    first.start()
+    stop, t = _watch(monkeypatch, lambda st, k, stop=None: ran.append(1) or stop.wait(5), first=first)
+    time.sleep(0.1)
+    assert ran == []                                   # đợt đầu lượt còn chạy
+    go.set()
+    _until(lambda: ran == [1])
+    stop.set()
+    t.join(2)
+    assert not t.is_alive() and ran == [1]
+
+
+def test_the_watch_rests_after_an_error_and_is_off_with_the_lane(monkeypatch):
+    import time
+
+    import agent_cron as ac
+    ran = []
+    stop, t = _watch(monkeypatch, lambda st, k, stop=None: ran.append(1) or "error", error=60)
+    _until(lambda: ran == [1])
+    time.sleep(0.1)
+    stop.set()
+    t.join(2)
+    assert ran == [1] and not t.is_alive()
+    monkeypatch.setenv("FLOP_FAUCET_AGENT_CLAIM", "off")
+    assert ac.testnet_claim_watch({}, KEY) is None
+
+
+@pytest.mark.parametrize("when", ["nap", "post"])
+def test_a_halted_burst_sends_nothing_more_and_resumes_soon(monkeypatch, when):
+    monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", "30")
+    monkeypatch.setenv("FLOP_FAUCET_SYNC", "on")
+    monkeypatch.setenv("FLOP_FAUCET_KEEP_CLAIM", "off")
+    sent, off, naps = [], [], []
+
+    def post(url, body):
+        sent.append(body["nonce"])
+        if when == "post" and len(sent) == 2:
+            off.append(1)
+        return 503, {"reason": "faucet_busy", "queue": "busy"}, {}
+
+    def nap(s):
+        naps.append(s)
+        if when == "nap" and len(naps) == 2:
+            off.append(1)
+    rec, out, alert = fac.run_step({}, KEY, ADDR, NOW, _get(), post, sleep=nap, log=lambda *a: None, halt=lambda: bool(off))
+    assert out == "busy-edge-keep-nonce:503" and alert is None and len(sent) == 2
+    assert int(NOW) < rec["next_ts"] <= int(NOW) + sum(naps) + fac.HALT_RETRY    # không chờ tới khung sau
+
+
+def test_a_halt_while_the_faucet_is_closed_sends_nothing(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", "30")
+    shut = {"faucet": {**LIMITS["faucet"], "agent": {**LIMITS["faucet"]["agent"], "queue": {"accepting": False}}}}
+    off, sent = [], []
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(limits=shut), _post([], sent), sleep=lambda s: off.append(1),
+                               log=lambda *a: None, halt=lambda: bool(off))
+    assert out == "queue-closed" and sent == [] and rec["next_ts"] <= int(NOW) + 60
+
+
+def test_a_claim_taken_in_when_the_session_ends_keeps_its_nonce(monkeypatch):
+    monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", "30")
+    monkeypatch.setenv("FLOP_FAUCET_SYNC", "on")
+    off = []
+
+    def post(url, body):
+        off.append(1)
+        raise TimeoutError("held")
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), post, sleep=lambda s: None, log=lambda *a: None, halt=lambda: bool(off))
+    assert out == "error-post:TimeoutError" and rec["nonce"] == rec["maybe_in"] == str(int(NOW * 1000))
+
+
+def test_the_watch_runs_only_around_the_buying_step():
+    import inspect
+
+    import agent_cron as ac
+    src = inspect.getsource(ac.main)
+    a, b, c, d, e = (src.index(x) for x in ("testnet_claim_watch(", "direct_session_step(", "_claim_watch[0].set()",
+                                            "_claim_watch[1].join()", "persist_durable_to_kv("))
+    assert a < b < c < d < e and "finally:" in src[b:c]
 
 
 # --- 502 khi hỏi biên nhận: hỏng thật (faucet nói transfer_failed) hay chưa rõ (SDK chính thức phân biệt, 23/12) ---
@@ -758,7 +879,8 @@ def _busy(wait_body=None, header=None, queue="busy"):
 
 
 def test_busy_pause_is_never_shorter_than_the_faucet_asks():
-    assert [fac.busy_pause(w)[0] for w in (None, 0, 1, 20, 21, 36, 60, 90)] == [20, 20, 20, 20, 20, 20, 20, 90]
+    # 30/12 (chủ ví): chờ đúng giờ hẹn, không dưới 20 giây (01/12 hẹn 1 giây, làm theo thì bị Cloudflare chặn)
+    assert [fac.busy_pause(w)[0] for w in (None, 0, 1, 20, 21, 36, 60, 90)] == [20, 20, 20, 20, 21, 36, 60, 90]
     assert "hẹn 1s" in fac.busy_pause(1)[1] and "không hẹn" in fac.busy_pause(None)[1]
 
 
@@ -769,8 +891,8 @@ def test_burst_waits_what_the_faucet_asks(monkeypatch):
            (503, {"reason": "indexer_unavailable", "retryAfterSeconds": 40}, None),
            (200, {"success": True, "amount": 10, "txHash": "0x1"}, None)]
     _, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post(ans, sent), sleep=slept.append, log=logs.append)
-    assert out == "claimed" and slept == [20, 20, 20, 20, 75, 20] and len(sent) == 7
-    assert "chờ 20s (faucet hẹn 28s)" in logs[0] and "không hẹn" in logs[3]
+    assert out == "claimed" and slept == [28, 33, 20, 20, 75, 40] and len(sent) == 7      # 30/12: đúng giờ hẹn, ít nhất 20 giây
+    assert "chờ 28s (faucet hẹn 28s)" in logs[0] and "chờ 20s (faucet hẹn 1s)" in logs[2] and "không hẹn" in logs[3]
 
 
 def test_long_wait_ends_the_burst_and_is_honoured_next_time(monkeypatch):
@@ -778,7 +900,7 @@ def test_long_wait_ends_the_burst_and_is_honoured_next_time(monkeypatch):
     slept, sent = [], []
     rec, _, _ = fac.run_step({}, KEY, ADDR, NOW, _get(), _post([_busy(30), _busy(3000)], sent),
                              sleep=slept.append, log=lambda m: None)
-    assert slept == [20] and len(sent) == 2 and rec["next_ts"] == int(NOW) + 3020
+    assert slept == [30] and len(sent) == 2 and rec["next_ts"] == int(NOW) + 3030
     w, t0 = fac.claim_window("14-4"), 1_797_984_000 + 14 * 60                # 14 phút sau đầu chu kỳ: khung còn 10 phút
     slept, sent = [], []
     rec, _, _ = fac.run_step({}, KEY, ADDR, t0, _get(), _post([_busy(240)] * 15, sent), window=w,
@@ -822,7 +944,7 @@ def test_burst_waits_for_the_queue_to_open_before_every_send(monkeypatch):
     rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get_seq([op, shut, shut, op, shut, _lim(held=True), op]),
                                _post([_busy(31), (200, {"success": True, "txHash": "0x1", "amount": "10"}, None)], sent),
                                sleep=slept.append, log=logs.append)
-    assert out == "claimed" and len(sent) == 2 and slept == [10, 10, 20, 10, 10]
+    assert out == "claimed" and len(sent) == 2 and slept == [10, 10, 31, 10, 10]
     assert sent[0][1]["nonce"] == sent[1][1]["nonce"] and "[1/20]" in "".join(logs)   # lần hỏi không tính là lần gửi
     assert sum("đang đóng" in m for m in logs) == 3 and sum("mở lại" in m for m in logs) == 2
 
@@ -969,9 +1091,65 @@ def test_sync_timeout_then_edge_busy_signs_a_new_nonce_next_burst_when_the_walle
     rec, s0 = go({}, NOW, [None, edge], lambda a: [])
     assert s0[0] == s0[1] == rec["nonce"]
     ok = (200, {"success": True, "txHash": "0xabc", "amount": 10}, {})
-    for now, grants, fresh in ((NOW + 1200, lambda a: [], True), (NOW + 1200, unread, False), (NOW + 120, lambda a: [], False)):
+    for now, grants, fresh in ((NOW + 1200, lambda a: [], True), (NOW + 120, lambda a: [], False),
+                               (NOW + 400, unread, False), (NOW + 700, unread, True)):       # không đọc được ví: đợi 10 phút
         _, s1 = go({**rec, "next_ts": 0}, now, [ok], grants)
         assert (int(s1[0]) > int(s0[0])) is fresh and (s1[0] == s0[0]) is not fresh
+
+
+def _held_burst(monkeypatch, grants, held=(1,), tries=30):
+    """Đợt đồng bộ: lần gửi `held` bị faucet giữ tới hết giờ chờ, còn lại báo bận. Trả (rec, outcome, [(giây, nonce)], log)."""
+    monkeypatch.setenv("FLOP_FAUCET_SYNC", "on")
+    monkeypatch.setenv("FLOP_FAUCET_BUSY_TRIES", str(tries))
+    t, seen, logs = [0], [], []
+
+    def nap(s):
+        t[0] += s
+
+    def post(url, body):
+        seen.append((t[0], body["nonce"]))
+        if len(seen) in held:
+            t[0] += 100
+            raise TimeoutError("read")
+        return 503, {"reason": "faucet_busy", "queue": "busy"}, {"Retry-After": "20"}
+    rec, out, _ = fac.run_step({}, KEY, ADDR, NOW, _get(ACHAIN), post, http_get_receipt=_rcpt([], []), sleep=nap,
+                               log=logs.append, clock=lambda: NOW + t[0], grants_fn=lambda a: grants(t[0]))
+    return rec, out, seen, logs
+
+
+def test_a_held_claim_that_paid_nothing_is_replaced_after_five_minutes_inside_the_burst(monkeypatch):
+    rec, out, seen, logs = _held_burst(monkeypatch, lambda t: [])
+    first = seen[0][1]
+    old, new = [s for s, n in seen if n == first], [s for s, n in seen if n != first]
+    assert max(old) < 100 + fac.TIMEOUT_RENEW <= min(new) <= 100 + fac.TIMEOUT_RENEW + 20   # tính từ lúc hết giờ chờ
+    assert len({n for _, n in seen}) == 2 and int(rec["nonce"] or rec["last_nonce"]) > int(first)
+    assert sum("ví chưa có tiền — ký nonce mới" in m for m in logs) == 1
+
+
+def test_a_held_claim_keeps_its_nonce_in_the_burst_while_the_wallet_cannot_be_read(monkeypatch):
+    calls = []
+
+    def unread(t):
+        calls.append(t)
+        raise RuntimeError("explorer")
+    _, _, seen, _ = _held_burst(monkeypatch, unread)
+    assert len({n for _, n in seen}) == 1
+    assert calls and all(b - a >= fac.RENEW_AFTER for a, b in zip(calls, calls[1:]))         # không hỏi explorer dồn dập
+
+
+def test_an_unreadable_wallet_only_delays_the_new_nonce_by_five_minutes():
+    s = ["7", 1000]
+    for age, read, due in ((59, True, False), (60, True, True), (60, False, False), (359, False, False), (360, False, True)):
+        assert fac.renew_due(s, "7", 1000 + age, read) is due
+    assert not fac.renew_due(s, "8", 9e9, True) and not fac.renew_due(None, "7", 9e9, True)
+
+
+def test_a_held_claim_that_was_paid_ends_the_burst_without_a_new_claim(monkeypatch):
+    def paid(t):
+        return [_batch(NOW + 150)] if t >= 150 else []
+    rec, out, seen, _ = _held_burst(monkeypatch, paid)
+    assert out == "claimed-onchain" and len({n for _, n in seen}) == 1
+    assert rec["nonce"] is None and rec["claims"][-1]["tier"] == "onchain" and "sync_502" not in rec
 
 
 def test_sync_timeout_repeats_the_same_nonce(monkeypatch):
