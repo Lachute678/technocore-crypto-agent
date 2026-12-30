@@ -3872,6 +3872,21 @@ def test_repeated_paid_misses_pause_the_wallet_for_a_while():
     assert not fd.note_offer_miss(g, used, NOW) and g["offer_miss"] == [NOW]                    # lần cũ hết cửa sổ
 
 
+def test_a_channel_paid_after_the_breaker_tripped_ends_the_pause():
+    # 30/12: phiên "settlement outcome unknown" là lần lỗi thứ 4, kênh được trả 3 phút sau mà ví vẫn nghỉ đủ 6 giờ.
+    st = {fd.KEY: {"image": fd.DEFAULT_IMAGE, "fail_run": {"n": 3, "miners": [fd._mkey(M2), fd._mkey(M3)]}}}
+    _settle_unknown(st)
+    g = st[fd.KEY]
+    assert g["wait_why"] == "fail breaker" and g["wait_until"] > NOW + 3600
+    assert step(st, MultiCLI(), explorer={CH2: _locked()}, now=NOW + 60)["outcome"] == "backoff"
+    r = step(st, MultiCLI(), explorer={CH2: paid()}, now=NOW + 300)
+    g = st[fd.KEY]
+    assert r["outcome"] != "backoff" and "fail_run" not in g and g.get("wait_why") != "fail breaker"
+    g = {"wait_until": NOW + 900, "wait_why": "rpc unreachable", "fail_run": {"n": 1}}            # nghỉ vì lý do khác: giữ
+    fd.breaker_ok(g)
+    assert g == {"wait_until": NOW + 900, "wait_why": "rpc unreachable"}
+
+
 def test_breaker_can_be_turned_off(monkeypatch, three_miners):
     monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "3")
     monkeypatch.setenv("FLOP_DIRECT_FAIL_BREAKER", "0")

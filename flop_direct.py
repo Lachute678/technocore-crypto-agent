@@ -289,8 +289,12 @@ def breaker_fail(g: dict, miner, msg, now: int) -> None:
 
 
 def breaker_ok(g: dict) -> None:
-    """Phiên thành công / kênh PAID: gỡ chuỗi lỗi và cầu dao."""
+    """Phiên thành công / kênh PAID: gỡ chuỗi lỗi và cầu dao, kể cả giờ nghỉ đang chạy. 30/12: SDK báo "settlement outcome unknown" cho kênh
+    được trả 3 phút sau đó -> cầu dao ngắt, chuỗi lỗi đã gỡ mà giờ nghỉ thì không, ví đứng thêm 4 giờ rưỡi."""
     g.pop("fail_run", None)
+    if g.get("wait_why") == "fail breaker":
+        g.pop("wait_until", None)
+        g.pop("wait_why", None)
 
 
 def breaker_check(g: dict, now: int, alert=None, log=print) -> bool:
