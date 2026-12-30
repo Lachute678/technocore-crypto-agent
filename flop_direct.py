@@ -236,6 +236,37 @@ FAIL_BREAKER_HOLD_SEC = 6 * 3600
 FAIL_BREAKER_HOLD_MAX_SEC = 24 * 3600
 
 
+# TRƯỢT OFFER, không phải lỗi miner hay mạng: agent khác giành mất offer / hết chỗ, lệnh mở không kịp vào khối, hay máy chủ offer lỗi. 29/12: bốn
+# lần như vậy ngắt cầu dao, mỗi lần hết giờ nghỉ lại trượt một offer -> nghỉ 6h, 12h, rồi 24h; ví đứng gần một ngày dù miner vẫn trả bình thường.
+# Không tính vào cầu dao và chuỗi lỗi của miner. Lần trượt trên chain vẫn mất phí mở, nên MISS_MAX lần trong MISS_WINDOW_SEC thì nghỉ chung một lúc.
+_OFFER_MISS_MARKERS = ("offernonceused", "nonce was already accepted", "minercapacityfullyreserved", "no live signed offer",
+                       "session offer discovery http", "offer open outcome unknown")
+_FREE_MISS_MARKERS = ("no live signed offer", "session offer discovery http")     # chưa gửi giao dịch nào: không mất phí
+MISS_BACKOFF_SEC = 5 * 60
+MISS_MAX = 3
+MISS_WINDOW_SEC = 3 * 3600
+MISS_HOLD_SEC = 3600
+
+
+def offer_missed(msg) -> bool:
+    low = str(msg or "").lower()
+    return any(x in low for x in _OFFER_MISS_MARKERS)
+
+
+def note_offer_miss(g: dict, msg, now: int, log=print) -> bool:
+    """Ghi một lần trượt offer có thể mất phí. True = vừa đủ MISS_MAX lần trong cửa sổ -> nghỉ chung MISS_HOLD_SEC."""
+    if any(x in str(msg or "").lower() for x in _FREE_MISS_MARKERS):
+        return False
+    seen = [int(t) for t in (g.get("offer_miss") or []) if isinstance(t, (int, float)) and 0 <= now - t < MISS_WINDOW_SEC] + [now]
+    if len(seen) < MISS_MAX:
+        g["offer_miss"] = seen
+        return False
+    g.pop("offer_miss", None)
+    g.update(wait_until=now + MISS_HOLD_SEC, wait_why="offers lost to other agents")
+    log(f"[direct] {len(seen)} lần trượt offer trong {MISS_WINDOW_SEC // 3600}h — nghỉ chung {MISS_HOLD_SEC // 60} phút cho đỡ mất phí mở")
+    return True
+
+
 def fail_breaker_n() -> int:
     try:
         return max(0, int(_env("FLOP_DIRECT_FAIL_BREAKER") or FAIL_BREAKER_DEFAULT))
@@ -1471,7 +1502,7 @@ def pace_limit(cfg: dict, now: int, salt: str = "") -> tuple[float, bool]:
 _DURABLE_TOP = ("day", "unknown_until", "wait_until", "wait_why", "prompt_idx", "miner_idx", "gnpt", "stats",
                 "last_attempt", "orphan_since", "orphan_last", "done", "unknown_escrow", "attempt", "rev",
                 "chain_scan_at", "chain_closed", "runtime_old_alerted", "image", "min_escrow_alerted",
-                "fail_run", "fee_wait", "fee_last")
+                "fail_run", "offer_miss", "fee_wait", "fee_last")
 _DURABLE_MINER = ("unknown_until", "wait_until", "wait_why", "cap", "sessions", "unknown_nonce", "unknown_since",
                   "unknown_escrow", "unknown_day", "fail_streak", "probe_at", "last_used", "health", "own_ok",
                   "own_fail", "rate", "own_hist")
@@ -2202,8 +2233,9 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
     # "cap": từ 28/12 agent tự bỏ qua miner hết chỗ (miner_capacity_reason) -> các lần hỏng vì lý do đó cũng hết ý nghĩa.
     # "cap2": lượt đầu hỏng thì thoát ngay thay vì chờ tới quá giờ.
     # "cap3": dừng thêm lượt theo số bằng chứng trên chain, chừa 500 khối để chốt -> lỗi "settlement outcome unknown" của cách cũ hết ý nghĩa.
+    # "cap4": trượt offer không còn tính là phiên hỏng -> gỡ cầu dao do các lần trượt 29/12 gây ra.
     client_now = (image_now + (f"#fee{cli_fee_ceiling()}x" if cli_fee_ceiling() else "")
-                  + (f"#tip{_flop_str(open_tip())}e{TX_ERA_BLOCKS}cap3" if open_tip() else ""))
+                  + (f"#tip{_flop_str(open_tip())}e{TX_ERA_BLOCKS}cap4" if open_tip() else ""))
     if g.get("image") != client_now:
         cleared = 0
         g.pop("fail_run", None)
@@ -3660,8 +3692,11 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                           f"{msg[:120]}) — có thể đã mở kênh. Ngừng miner này {UNKNOWN_HOLD_SEC // 3600}h, tìm kênh của "
                           f"ví {addr[:8]}… trên explorer.")
                 last = ("unknown_outcome", msg)
-                breaker_fail(g, m["miner"], msg, now)
-                breaker_check(g, now, alert, log)
+                if offer_missed(msg):                  # lệnh mở không vào khối: đối soát theo nonce, không tính là phiên hỏng
+                    note_offer_miss(g, msg, now, log)
+                else:
+                    breaker_fail(g, m["miner"], msg, now)
+                    breaker_check(g, now, alert, log)
                 break                                  # "outcome unknown" thường do RPC/chain: miner kế cũng sẽ gặp
             if refused and not has_ch and any(x in low for x in _RPC_DOWN_MARKERS):
                 g.update(wait_until=now + RPC_BACKOFF_SEC, wait_why="rpc unreachable")
@@ -3669,6 +3704,12 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
                     f"{m['miner'][:8]}…")
                 last = ("rpc_down", msg)
                 break                                  # miner kế cũng dùng cùng RPC: thử lại cả lượt sau
+            if offer_missed(msg):
+                st.update(wait_until=now + MISS_BACKOFF_SEC, wait_why="offer missed")
+                last = ("no_offer", msg)
+                if note_offer_miss(g, msg, now, log):
+                    break
+                continue
             streak = int(st.get("fail_streak") or 0) + 1
             st["fail_streak"] = streak
             st["own_fail"] = now
@@ -3676,7 +3717,7 @@ def run_step(state: dict, *, agent_key, now: int, network: str, fetch_channel, p
             st.update(wait_until=now + wait, wait_why=str(err.get("code") or "session failed")[:60])
             if streak > 1:
                 log(f"[direct] miner {m['miner'][:8]}… lỗi {streak} lần liền — nghỉ {wait // 3600}h")
-            last = ("no_offer" if "no live signed offer" in msg.lower() else "error", msg)
+            last = ("error", msg)
             breaker_fail(g, m["miner"], msg, now)
             if breaker_check(g, now, alert, log):
                 last = ("fail_breaker", msg)

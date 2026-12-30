@@ -3839,6 +3839,39 @@ def test_breaker_ignores_failures_of_a_single_miner():
     assert st[fd.KEY]["fail_run"]["n"] == 6 and st[fd.KEY].get("wait_why") != "fail breaker" and not alerts
 
 
+def _miss(msg, ch=None):
+    return (1, "", json.dumps({"ok": False, "code": "SESSION_FAILED", "message": msg, "channel": ch}))
+
+
+@pytest.mark.parametrize("msg", [
+    "computeChannel.OfferNonceUsed: This miner-scoped offer nonce was already accepted.",
+    "computeChannel.MinerCapacityFullyReserved: no capacity",
+    "session offer discovery HTTP 503; check that this indexer serves GET /api/session-offers"])
+def test_a_missed_offer_is_not_a_failed_session(msg):
+    st = {}
+    r = step(st, CLI(session=_miss(msg)))
+    m = mst(st)
+    assert r["outcome"] == "no_offer" and "fail_run" not in st[fd.KEY]
+    assert m["wait_until"] == NOW + fd.MISS_BACKOFF_SEC and not m.get("fail_streak") and not m.get("own_fail")
+
+
+def test_an_open_that_never_landed_keeps_its_hold_but_not_the_breaker():
+    st = {}
+    r = step(st, CLI(session=_miss("offer open outcome unknown; reconcile this channel at finality before retrying", "0x" + "ab" * 32)))
+    assert r["outcome"] == "unknown_outcome" and "fail_run" not in st[fd.KEY]
+    assert mst(st)["unknown_until"] == NOW + fd.UNKNOWN_HOLD_SEC and st[fd.KEY]["offer_miss"] == [NOW]
+
+
+def test_repeated_paid_misses_pause_the_wallet_for_a_while():
+    g, used = {}, "computeChannel.OfferNonceUsed"
+    assert not fd.note_offer_miss(g, used, NOW) and not fd.note_offer_miss(g, used, NOW + 60)
+    assert not fd.note_offer_miss(g, "session offer discovery HTTP 503", NOW + 90)             # không mất phí: không đếm
+    assert fd.note_offer_miss(g, used, NOW + 120)
+    assert g["wait_until"] == NOW + 120 + fd.MISS_HOLD_SEC and "offer_miss" not in g
+    g = {"offer_miss": [NOW - fd.MISS_WINDOW_SEC, NOW - fd.MISS_WINDOW_SEC]}
+    assert not fd.note_offer_miss(g, used, NOW) and g["offer_miss"] == [NOW]                    # lần cũ hết cửa sổ
+
+
 def test_breaker_can_be_turned_off(monkeypatch, three_miners):
     monkeypatch.setenv("FLOP_DIRECT_MAX_PER_RUN", "3")
     monkeypatch.setenv("FLOP_DIRECT_FAIL_BREAKER", "0")
@@ -5027,5 +5060,5 @@ def test_setting_the_open_tip_clears_the_breaker_and_retries_stuck_channels(monk
     monkeypatch.setenv("FLOP_DIRECT_OPEN_TIP", "0.2")
     step(st, cli, explorer=exp, now=NOW + 120)
     g = st[fd.KEY]
-    assert g["image"] == fd.DEFAULT_IMAGE + "#tip0.2e16cap3" and g.get("wait_why") != "fail breaker"
+    assert g["image"] == fd.DEFAULT_IMAGE + "#tip0.2e16cap4" and g.get("wait_why") != "fail breaker"
     assert [p for p in g["pending"] if p["channel"] == CH2][0]["rec_tx"] == "0x" + "ab" * 32
