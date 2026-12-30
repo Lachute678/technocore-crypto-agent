@@ -241,7 +241,9 @@ FAIL_BREAKER_HOLD_MAX_SEC = 24 * 3600
 # Không tính vào cầu dao và chuỗi lỗi của miner. Lần trượt trên chain vẫn mất phí mở, nên MISS_MAX lần trong MISS_WINDOW_SEC thì nghỉ chung một lúc.
 _OFFER_MISS_MARKERS = ("offernonceused", "nonce was already accepted", "minercapacityfullyreserved", "no live signed offer",
                        "session offer discovery http", "offer open outcome unknown")
-_FREE_MISS_MARKERS = ("no live signed offer", "session offer discovery http")     # chưa gửi giao dịch nào: không mất phí
+# Không mất phí: chưa gửi giao dịch, hoặc lệnh hết hạn trước khi vào khối. Đo 30/12 (hạn 16 khối): chỉ ~1/3 lệnh vào kịp, tip 0.06 hay 0.6 cũng
+# vậy -> trượt là chuyện thường, thử lại ngay lượt sau chứ không nghỉ.
+_FREE_MISS_MARKERS = ("no live signed offer", "session offer discovery http", "offer open outcome unknown")
 MISS_BACKOFF_SEC = 5 * 60
 MISS_MAX = 3
 MISS_WINDOW_SEC = 3 * 3600

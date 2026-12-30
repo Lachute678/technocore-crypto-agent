@@ -3859,7 +3859,7 @@ def test_an_open_that_never_landed_keeps_its_hold_but_not_the_breaker():
     st = {}
     r = step(st, CLI(session=_miss("offer open outcome unknown; reconcile this channel at finality before retrying", "0x" + "ab" * 32)))
     assert r["outcome"] == "unknown_outcome" and "fail_run" not in st[fd.KEY]
-    assert mst(st)["unknown_until"] == NOW + fd.UNKNOWN_HOLD_SEC and st[fd.KEY]["offer_miss"] == [NOW]
+    assert mst(st)["unknown_until"] == NOW + fd.UNKNOWN_HOLD_SEC and "offer_miss" not in st[fd.KEY]     # không mất phí
 
 
 def test_repeated_paid_misses_pause_the_wallet_for_a_while():
