@@ -139,3 +139,35 @@ def test_explorer_5xx_is_retried_for_real_after_a_short_pause_but_network_errors
     assert len(calls) == 2 * n + 1                                        # lỗi mạng: vẫn nghỉ đủ EXPLORER_DOWN_SEC
     t["now"] += ac.EXPLORER_DOWN_SEC
     assert ac._explorer_get("https://x/api/a").status_code == 200
+
+
+@pytest.mark.parametrize("path", ["compute-channels/0xabc", "accounts/5Fxyz/transactions"])
+def test_a_broken_detail_page_does_not_hide_the_channel_list(monkeypatch, path):
+    # 30/12: trang chi tiết kênh / giao dịch ví 503 liên tục, danh sách kênh vẫn 200 -> vẫn phải chấm được miner.
+    n = ac.EXPLORER_TRIES
+    calls = _seq(monkeypatch, [503] * n + [200])
+    assert ac._explorer_get(f"https://x/api/{path}").status_code == 503
+    assert ac._explorer_get(f"https://x/api/{path}").status_code == 503 and len(calls) == n     # cùng loại trang: không gọi lại
+    assert ac._explorer_get("https://x/api/compute-channels", params={"miner": "m"}).status_code == 200
+    assert len(calls) == n + 1
+
+
+def test_a_failing_channel_list_still_stops_the_detail_pages(monkeypatch):
+    calls = _seq(monkeypatch, [503] * ac.EXPLORER_TRIES)
+    assert ac._explorer_get("https://x/api/compute-channels").status_code == 503
+    assert ac._explorer_get("https://x/api/compute-channels/0xabc").status_code == 503
+    assert len(calls) == ac.EXPLORER_TRIES
+
+
+def test_a_slow_5xx_or_a_network_error_on_a_detail_page_still_rests_the_whole_host(monkeypatch):
+    clock = iter(range(0, 1000, 10))                                      # mỗi lần gọi mất 10 s
+    monkeypatch.setattr(ac.time, "monotonic", lambda: float(next(clock)))
+    calls = _seq(monkeypatch, [503] * ac.EXPLORER_TRIES)
+    assert ac._explorer_get("https://x/api/compute-channels/0xabc").status_code == 503
+    assert ac._explorer_get("https://x/api/compute-channels").status_code == 503 and len(calls) == ac.EXPLORER_TRIES
+    calls = _seq(monkeypatch, [requests.Timeout("slow")] * ac.EXPLORER_TRIES)
+    with pytest.raises(requests.Timeout):
+        ac._explorer_get("https://y/api/accounts/5F/transactions")
+    with pytest.raises(requests.ConnectionError):
+        ac._explorer_get("https://y/api/compute-channels")
+    assert len(calls) == ac.EXPLORER_TRIES

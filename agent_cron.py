@@ -4978,7 +4978,19 @@ EXPLORER_5XX_DOWN_SEC = 30
 # thẳng từ miner (~80% bị từ chối). Mailbox: phải hỏng hẳn MAILBOX_DOWN_AFTER lần đọc liên tiếp, và chỉ nghỉ MAILBOX_DOWN_SEC.
 MAILBOX_DOWN_SEC = 60
 MAILBOX_DOWN_AFTER = 2
-_EXPLORER_DOWN = {}                      # host -> (nghỉ tới lúc, loại lỗi, số lần đọc hỏng hẳn liên tiếp)
+_EXPLORER_DOWN = {}                      # host hoặc host#loại trang -> (nghỉ tới lúc, loại lỗi, số lần đọc hỏng hẳn liên tiếp)
+# FORK 30/12: FLOPScan 503 "Era-T reader unavailable" ở trang chi tiết kênh và giao dịch ví, còn danh sách kênh vẫn 200. Coi cả
+# host là sập thì mọi miner thành "stale" và offer tốt bị từ chối. 5xx NHANH ở các trang chi tiết chỉ nghỉ riêng loại trang đó;
+# 5xx chậm (explorer sập kiểu 30/11, ~10 s mỗi lần) và lỗi mạng vẫn nghỉ cả host.
+EXPLORER_SLOW_5XX_SEC = 5
+_EXPLORER_PAGES = (("compute-channels/*", re.compile(r"^/api/compute-channels/[^/?]+$")),
+                   ("accounts/*/transactions", re.compile(r"^/api/accounts/[^/?]+/transactions$")))
+
+
+def _explorer_page(host: str, url) -> str:
+    """Khoá nghỉ riêng của loại trang chi tiết ("host#loại"), hoặc chính `host` cho mọi trang khác."""
+    path = "/" + "/".join(str(url).split("?", 1)[0].split("/")[3:])
+    return next((f"{host}#{name}" for name, rx in _EXPLORER_PAGES if rx.match(path)), host)
 
 
 def _explorer_get(url, down_sec=None, down_after=1, **kw):
@@ -4987,7 +4999,10 @@ def _explorer_get(url, down_sec=None, down_after=1, **kw):
     kw.setdefault("headers", {"User-Agent": UA})
     kw.setdefault("timeout", 15)
     host = str(url).split("/")[2] if str(url).count("/") >= 2 else str(url)
+    page = _explorer_page(host, url)
     down = _EXPLORER_DOWN.get(host)
+    if page != host and not (down and time.time() < down[0]):
+        down = _EXPLORER_DOWN.get(page)
     if down and time.time() < down[0]:
         if down[1] == "exc":
             raise requests.ConnectionError(f"explorer {host} đang lỗi — bỏ qua trong lượt này")
@@ -4995,14 +5010,17 @@ def _explorer_get(url, down_sec=None, down_after=1, **kw):
         r.status_code, r.url, r.reason = 503, url, "Service Unavailable (explorer đang lỗi — bỏ qua trong lượt này)"
         r._content = b'{"error":"explorer down"}'
         return r
-    last = None
+    last, slow = None, False
     for i in range(EXPLORER_TRIES):
+        t0 = time.monotonic()
         try:
             r = requests.get(url, **kw)
         except (requests.Timeout, requests.ConnectionError) as e:
             last = e
         else:
+            slow = time.monotonic() - t0 >= EXPLORER_SLOW_5XX_SEC
             if r.status_code < 500:
+                _EXPLORER_DOWN.pop(page, None)
                 _EXPLORER_DOWN.pop(host, None)
                 return r
             last = r
@@ -5012,7 +5030,8 @@ def _explorer_get(url, down_sec=None, down_after=1, **kw):
     if down_sec is None:
         down_sec = EXPLORER_DOWN_SEC if isinstance(last, Exception) else EXPLORER_5XX_DOWN_SEC
     until = time.time() + down_sec if fails >= down_after else 0
-    _EXPLORER_DOWN[host] = (until, "exc" if isinstance(last, Exception) else "5xx", fails)
+    _EXPLORER_DOWN[host if slow or isinstance(last, Exception) else page] = (
+        until, "exc" if isinstance(last, Exception) else "5xx", fails)
     if isinstance(last, Exception):
         raise last
     return last
