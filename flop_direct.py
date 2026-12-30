@@ -1143,9 +1143,50 @@ export async function untaken(offers, rpc, get = fetch) {
     return left;
   } catch (e) { log(`pool not read: ${String(e?.message ?? e).slice(0, 100)}`); return offers; }
 }
+// What the newest block already rules out: an offer that was accepted, or a miner with no room left. The SDK reads only the finalized
+// block, 5-6 blocks behind, and an accepted offer leaves the pool at once. Such an open lands, fails and still pays the fee (30/12, twice).
+// Unreadable or unknown layout: keep the offers, the chain still decides.
+const NUMBER_KEY = "0x26aa394eea5630e07c48ae0c9558cef702a5c1b19ab7a04f536c519aca4983ac";    // System.Number
+const USED_KEY = "0x130ba67ef498736437f36679a246a754b8692755559d74c363c1c29405f921d7";      // ComputeChannel.UsedOfferNonces
+const CAP_KEYS = __CAP_KEYS__;    // HwCalibration cap, reservation rate, reservations (as miner_capacity_reason)
+export async function chainAllows(offers, rpc, get = fetch, crypto = null) {
+  if (!rpc || !offers.length) return offers;
+  try {
+    const c = crypto ?? createRequire(`${process.cwd()}/`)("@polkadot/util-crypto");
+    const map = (u8) => Buffer.from(c.blake2AsU8a(u8, 128)).toString("hex") + Buffer.from(u8).toString("hex");
+    const miner = map(c.decodeAddress(offers[0].offer.miner));
+    const nonce = ({ offer }) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(offer.nonce)); return map(b); };
+    const used = offers.map((x) => USED_KEY + miner + nonce(x)), caps = CAP_KEYS.map((k) => k + miner);
+    const r = await get(rpc, { method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(10_000),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "state_queryStorageAt", params: [[NUMBER_KEY, ...caps, ...used]] }) });
+    const at = new Map((await r.json()).result[0].changes);
+    const left = offers.filter((_, i) => (at.get(used[i]) ?? null) === null);
+    if (left.length < offers.length) log(`skipped ${offers.length - left.length} offers already accepted on chain`);
+    const full = noRoom(at.get(NUMBER_KEY), ...caps.map((k) => at.get(k)));
+    if (left.length && full) { log(`miner has no room: ${full}`); return []; }
+    return left;
+  } catch (e) { log(`chain not checked: ${String(e?.message ?? e).slice(0, 100)}`); return offers; }
+}
+function noRoom(number, ...raw) {
+  const [cap, rate, rows] = raw.map((h) => Buffer.from((h ?? "0x").slice(2), "hex"));
+  if (!number || cap.length < 8) return "";
+  const head = Buffer.from(number.slice(2), "hex").readUInt32LE(0), max = cap.readBigUInt64LE(0);
+  const need = rate.length === 8 ? rate.readBigUInt64LE(0) : max;
+  let sum = 0n, live = 0;
+  if (rows.length) {
+    const skip = [1, 2][rows[0] & 3];
+    const n = skip === 1 ? rows[0] >> 2 : skip === 2 ? rows.readUInt16LE(0) >> 2 : -1;
+    if (n < 0 || rows.length !== skip + n * __CAP_LEN__) return "";
+    for (let i = skip; i < rows.length; i += __CAP_LEN__) {
+      if (rows.readUInt32LE(i + 40) > head) { live++; sum += rows.readBigUInt64LE(i + 32); }
+    }
+  }
+  return sum + need > max || live >= __CAP_MAX__ ? `${live} channels hold ${sum}/${max} G_n/s, one more needs ${need}` : "";
+}
 const readCfg = () => { try { return JSON.parse(readFileSync(new URL("./turns.json", import.meta.url), "utf8")); } catch { return {}; } };
 // Retry chain reads while the RPC socket reconnects. Nothing here signs or submits a transaction.
-export function steady(rt, { now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), callMs = 45_000, cfg = readCfg() } = {}) {
+export function steady(rt, { now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), callMs = 45_000, cfg = readCfg(),
+  free = async (offers) => chainAllows(await untaken(offers, cfg.rpc), cfg.rpc) } = {}) {
   const retry = (name, call, again) => async (...args) => {
     const start = now();
     for (let n = 1; ; n++) {
@@ -1160,15 +1201,24 @@ export function steady(rt, { now = Date.now, sleep = (ms) => new Promise((r) => 
       }
     }
   };
-  const { snapshot, close, offers } = rt;
+  const { snapshot, close, offers, openingQuote, nextFeeMultiplier } = rt;
+  let last = [], picked = null;
   // Cheap offers are taken within a minute or two; the miner signs the next one soon after.
   if (offers) rt.offers = async (identity) => {
     const start = now();
     for (;;) {
-      const found = await untaken(pickOffers(await offers(identity), cfg.pick), cfg.rpc);
-      if (found.length || !cfg.pick || now() - start >= OFFER_WAIT_MS) return found;
+      const found = await free(pickOffers(await offers(identity), cfg.pick));
+      if (found.length || !cfg.pick || now() - start >= OFFER_WAIT_MS) return (last = found);
       await sleep(3000);
     }
+  };
+  // The SDK reads the fee multiplier last before it signs: look at the chosen offer once more there.
+  if (openingQuote) rt.openingQuote = (call) => { picked = call?.[1]?.[1] ?? null; return openingQuote(call); };
+  if (nextFeeMultiplier) rt.nextFeeMultiplier = async () => {
+    const v = await nextFeeMultiplier();
+    const x = last.find((o) => o.minerSignature === picked);
+    if (x && !(await free([x])).length) throw new Error("no live signed offer: taken while the open was being prepared; nothing was submitted");
+    return v;
   };
   const bounded = (id) => {
     let timer;
@@ -1237,7 +1287,8 @@ export async function extraTurns(c, cfg = JSON.parse(readFileSync(new URL("./tur
   return done;
 }
 if (process.argv[2] === "patch") patch(process.argv[3]);
-""".replace("__WINDOW_MARGIN__", str(WINDOW_MARGIN_BLOCKS))
+""".replace("__WINDOW_MARGIN__", str(WINDOW_MARGIN_BLOCKS)).replace("__CAP_KEYS__", json.dumps([CAP_KEY, CAP_RATE_KEY, CAP_RES_KEY]))
+TURNS_JS = TURNS_JS.replace("__CAP_LEN__", str(CAP_RES_LEN)).replace("__CAP_MAX__", str(CAP_RES_MAX))
 
 
 def write_turns(workdir: str, prompts: list, timeout: int, pick: dict = None, rpc: str = "") -> None:

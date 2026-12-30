@@ -4951,6 +4951,58 @@ console.log(JSON.stringify([await ids("u", pool({ result: ["0x84" + "AB".repeat(
     assert json.loads(r.stdout) == [[0xcd], [0xab, 0xcd], [0xab, 0xcd], [0xab, 0xcd]]
 
 
+@pytest.mark.skipif(not _NODE, reason="cần node")
+def test_container_checks_the_newest_block_for_accepted_offers_and_miner_room(tmp_path):
+    # 30/12: hai lệnh mở vào khối sau khi offer đã bị nhận / miner đã kín chỗ, mỗi lệnh mất 1.27 FLOP phí.
+    fd.write_turns(str(tmp_path), ["p2"], 1700, rpc="https://rpc.example")
+    (tmp_path / "c.mjs").write_text("""import { chainAllows } from "./turns.mjs";
+const crypto = { decodeAddress: () => new Uint8Array(32).fill(7), blake2AsU8a: () => new Uint8Array(16).fill(9) };
+const o = (n) => ({ offer: { miner: "5M", nonce: BigInt(n) } }), all = [o(1), o(2)];
+const u64 = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b; }, u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
+const row = (rate, lapses) => Buffer.concat([Buffer.alloc(32), u64(rate), u32(lapses)]), hex = (...b) => "0x" + Buffer.concat(b).toString("hex");
+let asked = "";
+const chain = (used, cap, rate, rows) => async (_, req) => { const { method, params: [keys] } = JSON.parse(req.body); asked = method;
+  const v = [hex(u32(100)), cap === null ? null : hex(u64(cap)), rate === null ? null : hex(u64(rate)),
+    rows ? hex(Buffer.from([rows.length << 2]), ...rows) : null, ...used];
+  return { json: async () => ({ result: [{ changes: keys.map((k, i) => [k, v[i]]) }] }) }; };
+const ids = async (get, rpc = "u") => (await chainAllows(all, rpc, get, crypto)).map((x) => Number(x.offer.nonce));
+console.log(JSON.stringify([
+  await ids(chain(["0x", null], 100, 20, [])),                                     // offer 1 đã được nhận
+  await ids(chain([null, null], 100, 20, [row(50, 200), row(31, 200)])),           // kín chỗ
+  await ids(chain([null, null], 100, 20, [row(50, 200), row(31, 100)])),           // một kênh đã hết hạn giữ chỗ
+  await ids(chain([null, null], 100, null, [row(1, 200)])),                        // không đặt mức mỗi kênh = giữ cả trần
+  await ids(chain([null, null], null, null, null)),                                // không có trần: để chain quyết định
+  await ids(async () => ({ json: async () => ({ error: 1 }) })), await ids(async () => { throw new Error("down"); }), await ids(null, "")]));
+console.log(asked);
+""", encoding="utf-8")
+    r = subprocess.run([_NODE, str(tmp_path / "c.mjs")], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    out, asked = r.stdout.splitlines()
+    assert json.loads(out) == [[2], [], [1, 2], [], [1, 2], [1, 2], [1, 2], [1, 2]]
+    assert asked == "state_queryStorageAt"
+
+
+@pytest.mark.skipif(not _NODE, reason="cần node")
+def test_container_looks_at_the_chosen_offer_again_just_before_signing(tmp_path):
+    fd.write_turns(str(tmp_path), ["p2"], 1700, pick={"minEscrow": str(10 ** 18), "turns": 1024, "duration": 2400, "need": 40})
+    (tmp_path / "s.mjs").write_text("""import { steady } from "./turns.mjs";
+const o = { offer: { minEscrow: 10n ** 18n, maxTurns: 1024, maxDuration: 2400n, nonce: 1n }, minerSignature: new Uint8Array(64) };
+const run = async (later, sig) => { let looks = 0;
+  const rt = steady({ offers: async () => [o], openingQuote: async (c) => c[0], nextFeeMultiplier: async () => 5n, snapshot: 0, close: 0 },
+    { free: async (x) => (looks++ ? later : x) });
+  await rt.offers(); const quote = await rt.openingQuote(["open", [{}, sig]]);
+  try { return [quote, String(await rt.nextFeeMultiplier()), looks]; } catch (e) { return [e.message, looks]; } };
+console.log(JSON.stringify([await run([o], o.minerSignature), await run([], o.minerSignature), await run([], null)]));
+""", encoding="utf-8")
+    r = subprocess.run([_NODE, str(tmp_path / "s.mjs")], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    good, lost, other = json.loads(r.stdout)
+    assert good == ["open", "5", 2] and other == ["open", "5", 1]
+    assert lost[1] == 2 and "nothing was submitted" in lost[0]
+    g = {}
+    assert fd.offer_missed(lost[0]) and not fd.note_offer_miss(g, lost[0], int(time.time())) and g == {}       # không mất phí, không đếm
+
+
 def test_an_offer_that_outlives_the_run_is_used_without_a_longer_session(monkeypatch):
     # 28/12: miner trả tốt nhất ký offer 2400 khối (~88 phút); trước đây bị loại vì CLI phải sống tới hết hạn kênh.
     _rung_env(monkeypatch)
