@@ -5093,7 +5093,16 @@ def test_open_tip_patches_the_sdk_signer_then_runs_the_cli(monkeypatch, tmp_path
     script = cmd[i + 4].replace("exec node", "exec echo")
     r = subprocess.run([sh, "-c", script, "flop", "session", "run"], cwd=tmp_path, capture_output=True, text=True)
     assert r.stdout.split() == ["dist/cli.js", "session", "run"] and not r.stderr
-    assert '        : tx.signAndSend(account, { tip: "200000000000000000", era: 16 }, callback);' in signer.read_text()
+    assert ('        : tx.signAndSend(account, { tip: "200000000000000000", '
+            'era: tx.method?.method?.startsWith("openChannel") ? 8 : 16 }, callback);') in signer.read_text()
+    node = shutil.which("node")
+    if node:                                                 # lệnh mở kênh hạn 8 khối, lệnh khác 16
+        js = ("const isExternalSigner = () => false;\nfunction send(tx, account, callback) {\n" + signer.read_text() + "}\n"
+              "for (const m of ['openChannelWithProfiledOffer', 'submitEvidence', undefined]) "
+              "send({ method: { method: m }, signAndSend: (a, o) => console.log(m, o.era, o.tip) }, 'x', null);\n")
+        r = subprocess.run([node, "-e", js], capture_output=True, text=True)
+        assert r.stdout.split() == ["openChannelWithProfiledOffer", "8", "2" + "0" * 17, "submitEvidence", "16", "2" + "0" * 17,
+                                    "undefined", "16", "2" + "0" * 17], r.stderr
     signer.write_text("changed")                              # image đổi bố cục: vẫn chạy CLI, báo stderr
     r = subprocess.run([sh, "-c", script, "flop", "session", "run"], cwd=tmp_path, capture_output=True, text=True)
     assert r.returncode == 0 and r.stdout.split() == ["dist/cli.js", "session", "run"] and "[tip]" in r.stderr

@@ -1053,6 +1053,10 @@ OPEN_TIP_MAX = Decimal("0.5")
 # Đo lại 28/12 trưa: lệnh chỉ vào khối trong ~4 khối CUỐI trước khi hết hạn (679/1034), còn xa hơn thì gần như không (52/5000). Hạn 32 khối = chờ ~60
 # giây, đủ để agent khác lấy mất offer (OfferNonceUsed, vẫn mất 1.27 FLOP phí, hai lần trong 28/12). 16 khối: ~20-25 giây.
 TX_ERA_BLOCKS = 16
+# Riêng lệnh MỞ KÊNH: 8 khối. Đo 30/12, 100 khối, 954 lệnh mở: gần như mọi lệnh vào đúng khối cuối của hạn (8 -> 7 khối, 16 -> 15, 32 -> 31), tỉ lệ
+# vào khối như nhau (~40%). Lệnh hạn 8 vào trước lệnh hạn 16/32 ký cùng lúc cho cùng offer. 20:02 30/12 agent khác ký cùng khối sinh, cùng hạn 16,
+# đứng trước trong cùng khối -> OfferNonceUsed, mất 1.27 FLOP. Lệnh khác (bằng chứng, chốt, hoàn) không phải đua, giữ hạn dài hơn.
+OPEN_ERA_BLOCKS = 8
 
 
 def open_tip() -> Decimal:
@@ -1320,7 +1324,8 @@ def cli_command(workdir: str, env_names, name: str = None, turns: bool = False) 
     turns_sh = (f"node /work/turns.mjs patch {CLI_SESSION_JS} >/dev/null 2>&1"
                 ' || echo "[turns] không chèn được nhiều lượt, CLI chạy một lượt" >&2; ') if turns else ""
     tip = open_tip_raw()
-    tip_sh = (f"sed -i 's/: tx\\.signAndSend(account, callback);/: tx.signAndSend(account, {{ tip: \"{tip}\", era: {TX_ERA_BLOCKS} }}, callback);/'"
+    era = f'tx.method?.method?.startsWith("openChannel") ? {OPEN_ERA_BLOCKS} : {TX_ERA_BLOCKS}'
+    tip_sh = (f"sed -i 's/: tx\\.signAndSend(account, callback);/: tx.signAndSend(account, {{ tip: \"{tip}\", era: {era} }}, callback);/'"
               f" {CLI_SIGNER_JS} 2>/dev/null; grep -q 'tip: \"{tip}\"' {CLI_SIGNER_JS} 2>/dev/null"
               ' || echo "[tip] không chèn được tip, CLI gửi không tip" >&2; ') if tip else ""
     pre_sh = tip_sh + turns_sh
